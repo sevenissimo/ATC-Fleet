@@ -23,7 +23,7 @@
 
 ## Review Focus
 
-- `pin` accidentally becoming a real write path (e.g. shared gated-write helper): pinned by a test asserting the client factory is never called.
+- `pin` accidentally becoming a real write path (e.g. shared gated-write helper), or leaking the entered PIN/payload: pinned by a test asserting the client factory is never called and the sentinel PIN appears nowhere in output.
 - `mi-keys --write` preview or `--show` output leaking token/bindkey bytes: pinned by sentinel-secret assertions on stdout+stderr.
 - `--restore` double-swap on retry: single-attempt writes pinned by fake-transport write-count tests.
 - `mac --set` making the sensor unreachable in HA/inventory silently: post-scan + explicit warnings pinned; inventory files untouched asserted.
@@ -108,21 +108,24 @@
 - [ ] **Step 4: Run tests + full suite** → PASS.
 - [ ] **Step 5: Commit** `feat: gated identity operations (mac/mi-keys/defaults/reboot/lr-reset)`.
 
-### Task 5: PIN simulated-only subcommand
+### Task 5: PIN simulated-only subcommand (interactive double entry + mandatory secrets save)
 
 **Files:**
-- Modify: `atc_fleet/cli.py`
+- Modify: `atc_fleet/cli.py`, `atc_fleet/inventory.py` (`store_pin_code` helper, `pin_code` in secret validation)
 - Test: `tests/test_pin_simulation.py`
 
 **Interfaces:**
-- Consumes: Task 2 `encode_pin`/`validate_pin_str`.
-- Produces: `pin --value NNNNNN` subcommand: no `--mac` argument; validates via `validate_pin_str`; on success prints `SIMULATED (not sent): payload=<hex>` and the upstream warnings verbatim in substance (enable/disable erases pairing info and reboots; `000000` disables; a forgotten PIN requires hardware flashing), exit 0. Invalid value → exit 2. The handler must not accept or use a client factory at all.
+- Consumes: Task 2 `encode_pin`/`validate_pin_str`; inventory resolution (flag > config > XDG default).
+- Produces:
+  - `store_pin_code(inventory_dir: Path, mac: str, pin: str) -> Path` in `inventory.py`: loads existing `secrets.yaml` if present (must be a mapping), sets `pin_code` (6-digit string) for the MAC, writes atomically mode 0600 (tmp+`os.replace`, `O_CREAT` 0600), returns the path. Creates the inventory dir if needed.
+  - `_SECRET_KEYS` gains `pin_code`; `_validate_secrets` requires exactly 6 decimal digits for it.
+  - `main(..., pin_input_fn=None)`: defaults to `getpass.getpass`. `pin --mac <MAC>` handler: prompt twice via `pin_input_fn` (`"New PIN: "` / `"Confirm PIN: "`), mismatch or invalid format → stderr error exit 2, nothing saved. On match: `store_pin_code(...)`, then print to stderr one simulated line (device by last three octets, `simulated only — not sent`) plus upstream warnings. **Neither PIN nor payload hex is ever printed.** The handler builds no BLE client (factory-injection counter stays zero in tests).
 
-- [ ] **Step 1: Write failing tests** — `pin --value 123456` → exit 0, stdout contains `SIMULATED` and payload `7040e20100`, and a counting fake factory records zero calls; `--value 000000` mentions disable; `--value 12345`/`12a456` → exit 2.
+- [ ] **Step 1: Write failing tests** — fake `pin_input_fn` sequence: match → exit 0, `secrets.yaml` in tmp inventory contains `pin_code` for the MAC with mode 0600, factory calls == 0, sentinel PIN string not in stdout+stderr; mismatch → exit 2, no file written/changed; invalid format → exit 2; save merges with pre-existing other secrets without dropping them.
 - [ ] **Step 2: Run tests, verify failure.**
-- [ ] **Step 3: Implement** per Interfaces. No BLE code path may be reachable from this handler.
+- [ ] **Step 3: Implement** per Interfaces. No BLE code path reachable from this handler.
 - [ ] **Step 4: Run tests** → PASS.
-- [ ] **Step 5: Commit** `feat: simulated-only PIN subcommand (never connects or writes)`.
+- [ ] **Step 5: Commit** `feat: simulated-only PIN subcommand (interactive double entry, mandatory secrets save)`.
 
 ### Task 6: Hardware verification (read-only + lr-reset confirmation)
 
@@ -133,7 +136,7 @@
 - [ ] **Step 1:** `mac` get on all five sensors (read-only) — compare with inventory filenames/known addresses.
 - [ ] **Step 2:** `mi-keys --show` on all five (masked) — record which blocks exist per sensor type; confirm no secret material in output.
 - [ ] **Step 3:** `lr-reset` status-only confirmation: read config, run `lr-reset` on the formerly coded-PHY sensor (already bt5phy=false via fleet apply → expected no-op change), re-read and confirm bits unchanged. Owner-confirmed before running.
-- [ ] **Step 4:** `pin --value 123456` simulation smoke (no device contacted).
+- [ ] **Step 4:** `pin` simulation smoke on the owner-designated test sensor (chosen for its stable cell voltage and predictable behaviour; identified only in-session, never in tracked docs): interactive double entry via injected input, confirm exit 0, `pin_code` saved in the local XDG `secrets.yaml`, and no BLE connection attempted (factory counter / no device traffic).
 - [ ] **Step 5:** Append redacted results; full suite green.
 - [ ] **Step 6: Commit** `docs: Phase C hardware verification (masked readbacks)`.
 

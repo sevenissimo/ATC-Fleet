@@ -9,7 +9,8 @@ Port the identity/key/lifecycle commands of the pvvx webapp as explicit,
 gated CLI **operations** (not declarative inventory state): MAC
 get/set/clean, full Xiaomi Mi-key readback/write/erase/restore, factory
 default config, reboot-on-disconnect, Long-Range reset — and a
-**simulated-only PIN command** that never writes to a device.
+**simulated-only PIN command** (interactive double entry, mandatory
+save to local `secrets.yaml`) that never writes to a device.
 
 Owner constraints: no real PIN setting in this phase (a forgotten PIN
 would require USB-TTL flashing to recover, and there is no time for
@@ -97,16 +98,25 @@ through this command alone (contrast `0x70` PIN, simulated only).
 ### `pin` — SIMULATED ONLY (`0x70`)
 
 - Codec `encode_pin(value: int) -> bytes` = `[0x70][u32 LE]`, tested.
-- CLI `pin --value NNNNNN`: validates exactly 6 decimal digits
-  (`000000`..`999999`, `000000` = disable semantics documented),
-  prints `SIMULATED (not sent): payload=<hex>` plus the upstream
-  warnings (enabling/disabling erases all pairing info and reboots;
-  a forgotten PIN requires hardware flashing), and exits 0.
-- **Never connects, never writes.** There is no flag in this phase that
-  makes it real. The subcommand takes no `--mac` (there is no device
-  interaction to target), making the no-write property structural,
-  not just conventional. A future phase may revisit real PIN setting
-  only with an explicit owner decision and a recovery plan.
+- CLI `pin --mac <MAC>`: **requires `--mac`** (it selects which entry
+  of the local `secrets.yaml` the PIN is mandatory-saved under; it is
+  never used to connect). The PIN is entered **interactively twice**
+  (no-echo prompt, Unix `passwd` style); a mismatch aborts with exit 2
+  and saves nothing. Exactly 6 decimal digits are validated
+  (`000000`..`999999`, `000000` = disable semantics documented).
+- On match, the PIN is **mandatorily saved** as `pin_code` (string,
+  preserving leading zeros) into the resolved inventory directory's
+  `secrets.yaml` (created mode 0600 if absent, atomic rewrite merged
+  with existing entries); a save failure exits 2.
+- Output: one simulated-operation line on stderr (device shown by last
+  three octets) plus the upstream warnings (enabling/disabling erases
+  all pairing info and reboots; a forgotten PIN requires hardware
+  flashing). Neither the PIN nor its encoded payload hex is ever
+  printed. Exit 0.
+- **Never connects, never writes to the device.** There is no flag in
+  this phase that makes it real; the handler does not even build a
+  BLE client. A future phase may revisit real PIN setting only with
+  an explicit owner decision and a recovery plan.
 
 ## Retry/confirmation matrix (builder call)
 
@@ -188,7 +198,10 @@ Real PIN setting (owner decision, this phase), declarative identity in
 
 ## Builder calls (settled here)
 
-- `pin` has no `--mac` and never connects; simulation is structural.
+- `pin` requires `--mac` (save target only) and never connects;
+  simulation is structural (handler builds no BLE client at all).
+  Double-entry interactive prompt; mandatory save to `secrets.yaml`
+  as `pin_code`; neither PIN nor payload hex is ever printed.
 - `mac` set/clean do not rename inventory files automatically.
 - Mi-keys show masks token/bindkey/cfg as `set (N bytes)`; DevNameID
   and MAC are shown in clear (not secrets).
