@@ -14,7 +14,7 @@ import yaml
 from .client import BleakTransport, DeviceClient, MemoIncomplete, MiKeysIncomplete, ReplyTimeout
 from .codec import (
     MTU_EXCHANGE, CodecError, encode_extdata, encode_mac_clean, encode_mac_set,
-    encode_xiaomi_keys, parse_cfg55,
+    encode_xiaomi_keys, parse_cfg55, validate_pin_str,
 )
 from .config import ConfigError, FleetConfig, default_inventory_dir, load_config
 from .engine import LYWSD03_HW_IDS
@@ -23,7 +23,7 @@ from .engine import apply_device, check_device, firmware_warning
 from .version_check import VersionChecker, default_cache_path
 from .inventory import (
     InventoryError, emit_common_yaml, emit_device_yaml, load_inventory,
-    load_secrets_for_mac,
+    load_secrets_for_mac, store_pin_code,
 )
 
 EXIT_FOR_STATUS = {"converged": 0, "applied": 0, "drift": 1, "verify-failed": 1,
@@ -695,6 +695,36 @@ def _run_lr_reset(args, make_client) -> int:
     return 0
 
 
+def _run_pin(args, inventory_dir: Path, pin_input_fn) -> int:
+    """Simulated-only PIN flow: double entry, mandatory secrets save, never connects."""
+    mac = args.mac.upper()
+    try:
+        first = pin_input_fn("New PIN: ")
+        second = pin_input_fn("Confirm PIN: ")
+    except EOFError:
+        print("pin: aborted", file=sys.stderr)
+        return 2
+    if first != second:
+        print("pin: PINs do not match (nothing saved)", file=sys.stderr)
+        return 2
+    try:
+        validate_pin_str(first)
+    except CodecError as e:
+        print(f"pin: {e}", file=sys.stderr)
+        return 2
+    try:
+        store_pin_code(inventory_dir, mac, first)
+    except (InventoryError, OSError) as e:
+        print(f"pin: could not save PIN: {e}", file=sys.stderr)
+        return 2
+    last3 = ":".join(mac.split(":")[-3:])
+    print(f"warning: pin for {last3} is SIMULATED only — not sent to the device; "
+          "saved to secrets.yaml", file=sys.stderr)
+    print("warning: real PIN setting erases all pairing info and reboots the device; "
+          "a forgotten PIN requires hardware flashing to recover", file=sys.stderr)
+    return 0
+
+
 def _run_discover(args, discover_fn) -> int:
     rows = discover_fn(args.timeout)
     rows.sort(key=lambda r: (r.get("rssi") is None, -(r.get("rssi") or -999)))
@@ -717,7 +747,8 @@ def _add_version_flags(parser) -> None:
 
 def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
          discover_fn: Callable[[float], list[dict]] | None = None,
-         version_checker=None, stderr_isatty: bool | None = None) -> int:
+         version_checker=None, stderr_isatty: bool | None = None,
+         pin_input_fn=None) -> int:
     make_client = make_client or _default_make_client
     if discover_fn is None:
         discover_fn = lambda timeout: asyncio.run(_discover(timeout))
@@ -820,6 +851,10 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     lr = sub.add_parser("lr-reset", help="reset Long Range / BT5 PHY persisted bits (0xDD)")
     lr.add_argument("--mac", required=True)
 
+    pn = sub.add_parser("pin", help="simulated-only PIN entry: saves to secrets.yaml, never sends to device")
+    pn.add_argument("--mac", required=True)
+    pn.add_argument("--inventory", default=None)
+
     args = p.parse_args(argv)
     if args.cmd == "discover":
         return _run_discover(args, discover_fn)
@@ -853,6 +888,15 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
         return _run_reboot(args, make_client)
     if args.cmd == "lr-reset":
         return _run_lr_reset(args, make_client)
+    if args.cmd == "pin":
+        import getpass
+        try:
+            fleet_config = load_config()
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return 2
+        inv_dir = Path(args.inventory or fleet_config.inventory or default_inventory_dir())
+        return _run_pin(args, inv_dir, pin_input_fn or getpass.getpass)
     try:
         fleet_config = load_config()
     except ConfigError as e:

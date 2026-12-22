@@ -227,6 +227,33 @@ def load_secrets_for_mac(inventory_dir: Path, mac: str) -> dict:
     return {k: str(v) for k, v in entry.items()}
 
 
+def store_pin_code(inventory_dir: Path, mac: str, pin: str) -> Path:
+    """Persist pin_code for a MAC into secrets.yaml (atomic, mode 0600)."""
+    import os as _os
+
+    mac_u = mac.upper()
+    inventory_dir = Path(inventory_dir)
+    inventory_dir.mkdir(parents=True, exist_ok=True)
+    path = inventory_dir / "secrets.yaml"
+    existing: dict = {}
+    if path.exists():
+        loaded = _load_yaml(path)
+        if not isinstance(loaded, dict):
+            raise InventoryError(f"{path}: top level must be a mapping")
+        existing = loaded
+    entry = existing.get(mac_u) or existing.get(mac_u.lower()) or {}
+    if not isinstance(entry, dict):
+        raise InventoryError(f"{path}: entry for {mac_u} must be a mapping")
+    entry["pin_code"] = pin
+    existing[mac_u] = entry
+    tmp = path.with_suffix(".tmp")
+    fd = _os.open(tmp, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+    with _os.fdopen(fd, "w") as fh:
+        fh.write(yaml.safe_dump(existing, sort_keys=False))
+    _os.replace(tmp, path)
+    return path
+
+
 def warn_if_secrets_permissive(path: Path) -> str | None:
     if os.name != "posix" or not path.exists():
         return None
