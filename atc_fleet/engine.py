@@ -28,6 +28,15 @@ class DeviceReport:
     entries: list[DiffEntry] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
+    fw_warning: str | None = None  # firmware freshness; TTY-gated in CLI, unlike `warnings`
+
+
+def firmware_warning(ver: int | None, latest: int | None) -> str | None:
+    """Shared freshness banner text for engine/capture/dump paths."""
+    if ver is None or latest is None or ver >= latest:
+        return None
+    return (f"firmware {ver >> 4}.{ver & 15} < latest {latest >> 4}.{latest & 15} "
+            "— consider updating (see 'atc-fleet update', Phase D)")
 
 
 def _public(cfg: dict) -> dict:
@@ -115,8 +124,13 @@ def _build_payloads(live: dict, desired: DeviceDesired, entries: list[DiffEntry]
     return payloads
 
 
+def _fw_from_live(report: DeviceReport, live: dict, latest_fw: int | None) -> None:
+    cfg = live.get("device_config") or {}
+    report.fw_warning = firmware_warning(cfg.get("_ver"), latest_fw)
+
+
 async def _run(desired: DeviceDesired, make_client: Callable[[str], DeviceClient], *,
-               apply: bool, set_time: bool = False) -> DeviceReport:
+               apply: bool, set_time: bool = False, latest_fw: int | None = None) -> DeviceReport:
     report = DeviceReport(mac=desired.mac, status="unreachable")
     client = make_client(desired.mac)
     try:
@@ -143,6 +157,7 @@ async def _run(desired: DeviceDesired, make_client: Callable[[str], DeviceClient
 
         entries, warnings = _diffs(live, desired)
         report.entries, report.warnings = entries, warnings
+        _fw_from_live(report, live, latest_fw)
         if not apply:
             report.status = "drift" if _needs_write(entries) else "converged"
             return report
@@ -179,6 +194,7 @@ async def _run(desired: DeviceDesired, make_client: Callable[[str], DeviceClient
                 return report
             entries, warnings = _diffs(live, desired)
             report.entries, report.warnings = entries, warnings
+            _fw_from_live(report, live, latest_fw)
             if not _needs_write(entries):
                 report.status = "applied"
                 return report
@@ -200,10 +216,11 @@ async def _run(desired: DeviceDesired, make_client: Callable[[str], DeviceClient
             pass
 
 
-async def check_device(desired: DeviceDesired, make_client: Callable[[str], DeviceClient]) -> DeviceReport:
-    return await _run(desired, make_client, apply=False)
+async def check_device(desired: DeviceDesired, make_client: Callable[[str], DeviceClient], *,
+                       latest_fw: int | None = None) -> DeviceReport:
+    return await _run(desired, make_client, apply=False, latest_fw=latest_fw)
 
 
 async def apply_device(desired: DeviceDesired, make_client: Callable[[str], DeviceClient], *,
-                       set_time: bool = False) -> DeviceReport:
-    return await _run(desired, make_client, apply=True, set_time=set_time)
+                       set_time: bool = False, latest_fw: int | None = None) -> DeviceReport:
+    return await _run(desired, make_client, apply=True, set_time=set_time, latest_fw=latest_fw)
