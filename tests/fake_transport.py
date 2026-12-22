@@ -8,8 +8,9 @@ from atc_fleet.client import ReplyTimeout
 class FakeTransport:
     def __init__(self, replies: dict[int, list[bytes]] | None = None, *, found: bool = True,
                  drop_first: dict[int, int] | None = None, drop_session_after_writes: int | None = None,
-                 connect_failures: int = 0):
+                 connect_failures: int = 0, frames: list[bytes] | None = None):
         self.replies = {k: list(v) for k, v in (replies or {}).items()}
+        self.frames = list(frames or [])
         self.found = found
         self.drop_first = dict(drop_first or {})
         self.drop_session_after_writes = drop_session_after_writes
@@ -49,6 +50,11 @@ class FakeTransport:
                 and len(set_writes) >= self.drop_session_after_writes):
             self._drop_fired = True
             self._connected = False
+
+    async def read_any(self, cmd_ids, timeout: float = 3.0) -> bytes:
+        if not self._connected or not self.frames:
+            raise ReplyTimeout("no frames queued")
+        return self.frames.pop(0)
 
     async def read_reply(self, cmd_id: int, timeout: float = 3.0) -> bytes:
         if self.drop_first.get(cmd_id, 0) > 0:

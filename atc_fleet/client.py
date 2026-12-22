@@ -6,8 +6,8 @@ import asyncio
 from typing import Protocol
 
 from .codec import (
-    MTU_EXCHANGE, CodecError, encode_xiaomi_keys, parse_devinfo,
-    parse_measure, parse_memo_reply,
+    MTU_EXCHANGE, CodecError, MiBlockAccumulator, encode_xiaomi_keys,
+    parse_devinfo, parse_mac_reply, parse_measure, parse_memo_reply,
 )
 from .commands import REGISTRY
 
@@ -20,6 +20,14 @@ class ReplyTimeout(TimeoutError):
 
 class DeviceUnreachable(ConnectionError):
     pass
+
+
+class MiKeysIncomplete(Exception):
+    """Staged Mi-keys readback ended early; `partial` maps block id -> bytes."""
+
+    def __init__(self, partial: dict[int, bytes]):
+        super().__init__(f"Mi keys readback incomplete ({len(partial)} blocks)")
+        self.partial = partial
 
 
 class MemoIncomplete(Exception):
@@ -39,6 +47,7 @@ class Transport(Protocol):
     def is_connected(self) -> bool: ...
     async def write(self, data: bytes, with_response: bool = False) -> None: ...
     async def read_reply(self, cmd_id: int, timeout: float = 3.0) -> bytes: ...
+    async def read_any(self, cmd_ids, timeout: float = 3.0) -> bytes: ...
 
 
 class BleakTransport:
@@ -119,6 +128,21 @@ class BleakTransport:
             return await asyncio.wait_for(self._queue(cmd_id).get(), timeout)
         except asyncio.TimeoutError:
             raise ReplyTimeout(f"no reply to {cmd_id:#04x} within {timeout}s") from None
+
+    async def read_any(self, cmd_ids, timeout: float = 3.0) -> bytes:
+        tasks = {asyncio.ensure_future(self._queue(c).get()): c for c in cmd_ids}
+        try:
+            done, _pending = await asyncio.wait(tasks, timeout=timeout)
+        except Exception:
+            for t in tasks:
+                t.cancel()
+            raise
+        if not done:
+            for t in tasks:
+                t.cancel()
+            raise ReplyTimeout(f"no frame within {timeout}s")
+        task = next(iter(done))
+        return task.result()
 
 
 class DeviceClient:
@@ -257,6 +281,24 @@ class DeviceClient:
             except Exception:
                 pass
         return failures
+
+    async def get_mac(self) -> dict:
+        reply = await self.request(b"\x10", 0x10)
+        return parse_mac_reply(reply)
+
+    async def read_mi_keys_all(self, timeout: float = 10.0, idle: float = 3.0) -> dict[int, bytes]:
+        """Staged Mi-key readback: one [0x15] request, never retried."""
+        await self.transport.write(b"\x15")
+        acc = MiBlockAccumulator()
+        try:
+            while not acc.complete:
+                frame = await self.transport.read_any((0x10, 0x11, 0x12, 0x13, 0x14),
+                                                      timeout)
+                if acc.feed(frame):
+                    break
+        except (ReplyTimeout, CodecError) as e:
+            raise MiKeysIncomplete(dict(acc.blocks)) from e
+        return dict(acc.blocks)
 
     async def write_no_reply(self, payload: bytes) -> None:
         await self.transport.write(payload)
