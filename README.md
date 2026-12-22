@@ -8,10 +8,35 @@ firmware updates use upstream `utils/ble_ota.py` (roadmap: see
 
 ## Install
 
+Recommended (isolated tool environment, binary on PATH):
+
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install .
+uv tool install .
+atc-fleet --help
 ```
+
+Alternative with a classic venv (also used for development):
+
+```bash
+uv venv .venv
+uv pip install -e ".[dev]"
+.venv/bin/atc-fleet --help
+```
+
+## Persistent configuration
+
+Optional defaults live in `$XDG_CONFIG_HOME/atc-fleet/config.toml`
+(default `~/.config/atc-fleet/config.toml`):
+
+```toml
+inventory = "/path/to/your/inventory"
+no_version_check = false
+debug = false
+```
+
+Precedence: CLI flag > environment variable > config file > built-in
+default. The firmware-version cache stays in the XDG cache directory
+(`~/.cache/atc-fleet/`).
 
 ## Inventory (local only — never commit)
 
@@ -84,7 +109,8 @@ printed by this tool.
 ## Development
 
 ```bash
-.venv/bin/pip install -e '.[dev]'
+uv venv .venv
+uv pip install -e ".[dev]"
 .venv/bin/python -m pytest -q
 ```
 

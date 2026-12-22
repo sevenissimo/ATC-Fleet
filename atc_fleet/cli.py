@@ -13,6 +13,7 @@ import yaml
 
 from .client import BleakTransport, DeviceClient, MemoIncomplete, ReplyTimeout
 from .codec import encode_extdata
+from .config import ConfigError, FleetConfig, load_config
 from .engine import LYWSD03_HW_IDS
 from .diff import render_diff
 from .engine import apply_device, check_device, firmware_warning
@@ -58,12 +59,13 @@ def _print_banner(text: str | None, *, force: bool, tty: bool) -> None:
         print(f"  warning: {text}", file=sys.stderr)
 
 
-def _version_settings(args, *, tty: bool) -> tuple[bool, bool]:
+def _version_settings(args, *, tty: bool, config: FleetConfig | None = None) -> tuple[bool, bool]:
     """(enabled, force_print).
 
-    Precedence: --no-version-check > env opt-out > --version-check.
-    Fetching only happens when the banner could actually be shown
-    (TTY stderr or forced): piped/cron runs never contact GitHub.
+    Precedence: --no-version-check > env opt-out > --version-check
+    (force print) > config file > TTY default. Fetching only happens
+    when the banner could actually be shown (TTY stderr or forced):
+    piped/cron runs never contact GitHub.
     """
     if getattr(args, "no_version_check", False):
         return False, False
@@ -71,6 +73,8 @@ def _version_settings(args, *, tty: bool) -> tuple[bool, bool]:
         return False, False
     if getattr(args, "version_check", False):
         return True, True
+    if config is not None and config.no_version_check:
+        return False, False
     return tty, False
 
 
@@ -492,7 +496,7 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
 
     c = sub.add_parser("capture", help="read a golden device into inventory YAML")
     c.add_argument("--mac", required=True)
-    c.add_argument("--inventory", default="inventory")
+    c.add_argument("--inventory", default=None)
     c.add_argument("--force", action="store_true")
     # Rule: bindkeys are extracted from the device on first capture
     # (source of truth); cross-check against HA-side copies locally.
@@ -504,7 +508,7 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     for name in ("check", "apply"):
         s = sub.add_parser(name, help=f"{name} fleet against inventory")
         s.add_argument("mac", nargs="*")
-        s.add_argument("--inventory", default="inventory")
+        s.add_argument("--inventory", default=None)
         if name == "apply":
             s.add_argument("--set-time", action="store_true")
         s.add_argument("--allow-sensor-writes", action="store_true",
@@ -514,7 +518,7 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
 
     du = sub.add_parser("dump", help="print raw command replies (secrets masked)")
     du.add_argument("--mac", required=True)
-    du.add_argument("--inventory", default="inventory")
+    du.add_argument("--inventory", default=None)
     _add_version_flags(du)
 
     io_p = sub.add_parser("info", help="device info (devinfo/addrs/sensor/flash/i2c scan)")
@@ -568,10 +572,18 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
         return _run_gated_write(args, make_client, bytes([0x45, args.value]), "trg-out", gate=False)
     if args.cmd == "sensor-default":
         return _run_sensor_default(args, make_client)
-    enabled, force_banner = _version_settings(args, tty=stderr_isatty)
+    try:
+        fleet_config = load_config()
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
+    if getattr(args, "inventory", None) is None and hasattr(args, "inventory"):
+        args.inventory = fleet_config.inventory or "inventory"
+    enabled, force_banner = _version_settings(args, tty=stderr_isatty, config=fleet_config)
     checker = version_checker
     if checker is None and enabled:
-        checker = _default_checker()
+        checker = _default_checker() if not fleet_config.debug else VersionChecker(
+            default_cache_path(), debug=True)
     latest_fw = _fetch_latest(checker, enabled)
     if args.cmd == "capture":
         return _run_capture(args, make_client, latest_fw=latest_fw,
