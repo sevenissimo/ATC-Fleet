@@ -56,15 +56,28 @@ def _print_banner(text: str | None, *, force: bool, tty: bool) -> None:
         print(f"  warning: {text}", file=sys.stderr)
 
 
-def _version_settings(args) -> tuple[bool, bool]:
-    """(enabled, force_print): --no-version-check > env opt-out > --version-check."""
+def _version_settings(args, *, tty: bool) -> tuple[bool, bool]:
+    """(enabled, force_print).
+
+    Precedence: --no-version-check > env opt-out > --version-check.
+    Fetching only happens when the banner could actually be shown
+    (TTY stderr or forced): piped/cron runs never contact GitHub.
+    """
     if getattr(args, "no_version_check", False):
         return False, False
     if os.environ.get("ATC_FLEET_NO_VERSION_CHECK") == "1":
         return False, False
     if getattr(args, "version_check", False):
         return True, True
-    return True, False
+    return tty, False
+
+
+def _default_checker():
+    try:
+        return VersionChecker(default_cache_path(),
+                              debug=os.environ.get("ATC_FLEET_DEBUG") == "1")
+    except Exception:
+        return VersionChecker(None, debug=os.environ.get("ATC_FLEET_DEBUG") == "1")
 
 
 def _fetch_latest(checker, enabled: bool) -> int | None:
@@ -261,11 +274,10 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     args = p.parse_args(argv)
     if args.cmd == "discover":
         return _run_discover(args, discover_fn)
-    enabled, force_banner = _version_settings(args)
+    enabled, force_banner = _version_settings(args, tty=stderr_isatty)
     checker = version_checker
     if checker is None and enabled:
-        checker = VersionChecker(default_cache_path(),
-                                 debug=os.environ.get("ATC_FLEET_DEBUG") == "1")
+        checker = _default_checker()
     latest_fw = _fetch_latest(checker, enabled)
     if args.cmd == "capture":
         return _run_capture(args, make_client, latest_fw=latest_fw,

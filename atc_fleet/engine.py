@@ -149,6 +149,7 @@ async def _run(desired: DeviceDesired, make_client: Callable[[str], DeviceClient
             report.error = f"unrecognized layout in {secs}; run dump to inspect raw replies"
             return report
 
+        _fw_from_live(report, live, latest_fw)  # banner also on refused devices
         hw_id = (live.get("device_config") or {}).get("_hw_id")
         if hw_id not in LYWSD03_HW_IDS:
             report.status = "refused"

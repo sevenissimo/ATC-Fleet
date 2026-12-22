@@ -54,6 +54,28 @@ def run_check(tmp_path, checker, *, tty=False, extra=(), env=None, monkeypatch=N
                 make_client=factory(t), version_checker=checker, stderr_isatty=tty)
 
 
+def test_failing_checker_does_not_change_exit(tmp_path, capsys):
+    checker = StubChecker(fail=True)
+    rc = run_check(tmp_path, checker, tty=True)
+    out, err = capsys.readouterr()
+    assert rc == 0  # converged fixture; fetch failure must be silent
+    assert "Traceback" not in err and "firmware" not in err
+
+
+def test_broken_default_cache_path_does_not_crash(tmp_path, capsys, monkeypatch):
+    import atc_fleet.cli as cli
+
+    def boom():
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(cli, "default_cache_path", boom)
+    d = inv_dir(tmp_path)
+    t = FakeTransport(replies(ver=0x59))
+    rc = main(["check", "--inventory", str(d), "--version-check"], make_client=factory(t))
+    assert rc == 0
+    assert "Traceback" not in capsys.readouterr().err
+
+
 def test_banner_on_stderr_when_tty(tmp_path, capsys):
     checker = StubChecker()
     rc = run_check(tmp_path, checker, tty=True)
@@ -63,10 +85,12 @@ def test_banner_on_stderr_when_tty(tmp_path, capsys):
     assert rc in (0, 1)  # device converged/drift unaffected by banner
 
 
-def test_banner_suppressed_when_not_tty(tmp_path, capsys):
-    rc = run_check(tmp_path, StubChecker(), tty=False)
+def test_banner_suppressed_and_no_fetch_when_not_tty(tmp_path, capsys):
+    checker = StubChecker()
+    rc = run_check(tmp_path, checker, tty=False)
     out, err = capsys.readouterr()
     assert "firmware" not in err and "firmware" not in out
+    assert checker.calls == 0  # piped/cron runs must not contact GitHub
 
 
 def test_version_check_flag_forces_banner_non_tty(tmp_path, capsys):

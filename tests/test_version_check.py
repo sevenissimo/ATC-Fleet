@@ -76,6 +76,16 @@ def test_corrupt_cache_triggers_refetch(tmp_path):
     assert json.loads(cache.read_text())["version"] == 89
 
 
+def test_insane_fetched_at_is_not_fresh(tmp_path):
+    for bad_ts in (float("inf"), 2_000_000.0):  # Infinity and far-future
+        cache = tmp_path / "firmware.json"
+        cache.write_text(json.dumps({"version": 80, "fetched_at": bad_ts}))
+        fetch, calls = make_fetch()
+        vc = VersionChecker(cache, fetch=fetch, now=Clock(1_000_000.0), ttl=86400)
+        assert vc.latest() == 89
+        assert len(calls) == 1
+
+
 def test_no_cache_path_fetch_only():
     fetch, calls = make_fetch()
     vc = VersionChecker(None, fetch=fetch, now=Clock())

@@ -179,17 +179,25 @@ TTY-gated stderr banner on check/capture/dump, `--version-check`
 forcing, flag-conflict exit 2, and `--no-version-check` skipping the
 fetch; cache TTL/corruption/stale-fallback tests with `tmp_path`.
 
-## THB2 / iSearching feasibility (deferred)
+## THB2 / iSearching: out of scope, definitively
 
-- Different SoCs (PHY622x2, ST17H66B), different GATT config service
-  (`0xFCD2`, numeric service commands in `PHY62x2BTHome.html`), different
-  OTA (custom bootloader; first flash requires USB-COM programmer —
-  out of scope for a BLE config tool).
-- Concepts transfer (adv interval, measure period, TX power, BTHome
-  bindkey), so a future driver could reuse the inventory *shape* with
-  its own codec/transport module. It is a separate spec and is not on
-  the critical path for the ATC fleet. If ever done, scope would be
-  BLE config + OTA of APP firmware only, no USB programming.
+Owner decision (2026-12-22): do **not** implement THB2/iSearching (or
+other PHY622x2/ST17H66B families) in this project. They use different
+SoCs, a different GATT config service (`0xFCD2`, numeric service
+commands in `PHY62x2BTHome.html`) and a different OTA with USB-COM
+first-flash; they belong to a separate tool/repo if ever pursued.
+
+## Future idea (backlog, not yet designed): inter-sensor calibration
+
+The owner has not used the webapp's graph/memo pages yet and will study
+them. A later phase could use *statistical co-location calibration*:
+place several sensors together for N hours, collect simultaneous
+readings (memo download / live measures from Phase B), compute each
+sensor's offset against the fleet median (robust statistics), and
+apply corrections via the sensor coefficients (`0x25`, Phase B).
+Prerequisites: Phase B memo/live data access. Minimum co-location
+duration, sample count, and outlier handling are to be designed when
+that phase is scoped; it is not part of this roadmap's commitments.
 
 ## Constraints carried over (all phases)
 
@@ -210,8 +218,15 @@ fetch; cache TTL/corruption/stale-fallback tests with `tmp_path`.
   only** (`DeviceReport.fw_warning`); existing warnings keep
   unconditional stdout; `--json` unchanged.
 - Cache TTL 24 h in the user cache dir; expired cache is a fallback
-  when refetch fails, corrupt cache triggers one refetch.
+  when refetch fails, corrupt/insane-timestamp cache triggers one
+  refetch. Fetching happens only when the banner could be shown
+  (TTY stderr or `--version-check`): piped/cron runs never contact
+  GitHub (final-review ruling, superseding the earlier
+  fetch-anyway-for-cache behavior).
 - Flag precedence: `--no-version-check` > env opt-out >
   `--version-check` (force print only); both flags together = CLI error.
-- Debug flash commands remain out of the roadmap unless a later phase
-  explicitly adds them behind `--dangerous`.
+- Debug flash commands (`0xD1–0xDE`) are permanently out of scope.
+- THB2/iSearching support is permanently out of scope for this repo.
+- Phase D vendors upstream `ble_ota.py` (pinned snapshot + provenance)
+  instead of reimplementing OTA; ExtOTA `0x73` support is a possible
+  later addition only.

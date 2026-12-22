@@ -7,6 +7,7 @@ and never raises into command execution.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
@@ -86,7 +87,9 @@ class VersionChecker:
         if self._memory is not None:
             return self._memory
         cached, fetched_at = self._read_cache()
-        if cached is not None and fetched_at is not None and (self._now() - fetched_at) < self.ttl:
+        age = (self._now() - fetched_at) if fetched_at is not None else None
+        if (cached is not None and age is not None and math.isfinite(age)
+                and 0 <= age < self.ttl):
             self._memory = cached
             return cached
         try:
