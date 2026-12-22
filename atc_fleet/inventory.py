@@ -18,7 +18,7 @@ MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 SECTION_KEYS = {"device_config", "comfort", "sensor", "trg", "clock", "trsc"}
 _DEVICE_CONFIG_KEYS = set(_CFG55_KEYS)
 _COMFORT_KEYS = {"temp_lo_c", "temp_hi_c", "humi_lo_pct", "humi_hi_pct"}
-_SECRET_KEYS = {"bthome_bindkey", "xiaomi_token", "xiaomi_bindkey"}
+_SECRET_KEYS = {"bthome_bindkey", "xiaomi_token", "xiaomi_bindkey", "pin_code"}
 
 
 class InventoryError(ValueError):
@@ -194,6 +194,10 @@ def _validate_secrets(secrets: dict, ctx: str):
         if not isinstance(vals, dict):
             raise InventoryError(f"{ctx}: secrets for {mac} must be a mapping")
         _check_keys("secrets", vals, _SECRET_KEYS, ctx)
+        if "pin_code" in vals:
+            pin = str(vals["pin_code"])
+            if len(pin) != 6 or not pin.isdigit():
+                raise InventoryError(f"{ctx}: pin_code for {mac} must be exactly 6 digits")
         try:
             if "bthome_bindkey" in vals:
                 encode_bthome_bindkey(str(vals["bthome_bindkey"]))
@@ -203,6 +207,24 @@ def _validate_secrets(secrets: dict, ctx: str):
                 encode_xiaomi_keys(str(vals["xiaomi_token"]), str(vals["xiaomi_bindkey"]))
         except CodecError as e:
             raise InventoryError(f"{ctx}: invalid secret for {mac}: {e}") from e
+
+
+def load_secrets_for_mac(inventory_dir: Path, mac: str) -> dict:
+    """Read one MAC's secrets directly (no full inventory load).
+
+    Used by standalone identity operations, incl. recovery targets
+    that may not have a device file in the inventory.
+    """
+    path = Path(inventory_dir) / "secrets.yaml"
+    if not path.exists():
+        raise InventoryError(f"secrets.yaml not found in {inventory_dir}")
+    data = _load_yaml(path)
+    mac_u = mac.upper()
+    entry = data.get(mac_u) or data.get(mac_u.lower())
+    if not isinstance(entry, dict):
+        raise InventoryError(f"secrets.yaml: no secrets for {mac_u}")
+    _validate_secrets({mac_u: entry}, "secrets.yaml")
+    return {k: str(v) for k, v in entry.items()}
 
 
 def warn_if_secrets_permissive(path: Path) -> str | None:

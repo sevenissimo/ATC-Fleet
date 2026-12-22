@@ -11,8 +11,11 @@ from typing import Callable
 
 import yaml
 
-from .client import BleakTransport, DeviceClient, MemoIncomplete, ReplyTimeout
-from .codec import encode_extdata
+from .client import BleakTransport, DeviceClient, MemoIncomplete, MiKeysIncomplete, ReplyTimeout
+from .codec import (
+    MTU_EXCHANGE, CodecError, encode_extdata, encode_mac_clean, encode_mac_set,
+    encode_xiaomi_keys, parse_cfg55,
+)
 from .config import ConfigError, FleetConfig, default_inventory_dir, load_config
 from .engine import LYWSD03_HW_IDS
 from .diff import render_diff
@@ -20,6 +23,7 @@ from .engine import apply_device, check_device, firmware_warning
 from .version_check import VersionChecker, default_cache_path
 from .inventory import (
     InventoryError, emit_common_yaml, emit_device_yaml, load_inventory,
+    load_secrets_for_mac,
 )
 
 EXIT_FOR_STATUS = {"converged": 0, "applied": 0, "drift": 1, "verify-failed": 1,
@@ -458,6 +462,239 @@ def _run_sensor_default(args, make_client) -> int:
     return 0
 
 
+def _normalize_mac_arg(s: str) -> str:
+    s = s.strip().upper().replace("-", ":")
+    if ":" not in s and len(s) == 12:
+        return ":".join(s[i:i + 2] for i in range(0, 12, 2))
+    return s
+
+
+def _run_mac(args, make_client, discover_fn) -> int:
+    mac = args.mac.upper()
+    is_set = getattr(args, "mac_set", None) is not None
+    is_clean = bool(getattr(args, "clean", False))
+    if is_set or is_clean:
+        try:
+            target = _normalize_mac_arg(args.mac_set) if is_set else None
+            payload = encode_mac_set(target, args.rand) if is_set else encode_mac_clean()
+        except CodecError as e:
+            print(f"mac: {e}", file=sys.stderr)
+            return 2
+        if not args.yes:
+            print(f"would send: {payload.hex()}")
+            return 2
+    else:
+        payload = None
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            if payload is None:
+                return await client.get_mac()
+            await client.write_no_reply(payload)  # single attempt by design
+            return "written"
+        finally:
+            await client.close()
+
+    snapshot: set[str] = set()
+    if payload is not None and is_clean and not args.no_scan:
+        try:
+            snapshot = {r["mac"].upper() for r in discover_fn(10)}
+        except Exception:
+            snapshot = set()
+    try:
+        result = asyncio.run(_go())
+    except Exception as e:
+        print(f"mac: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if result is None:
+        print(f"mac: {mac} unreachable", file=sys.stderr)
+        return 2
+    if payload is None:
+        print(f"mac={result['mac']} rand={result['rand']}")
+        return 0
+    print("mac write sent (device reboots on disconnect)")
+    if not args.no_scan:
+        try:
+            rows = discover_fn(30)
+            found = {r["mac"].upper() for r in rows}
+            if is_set:
+                if target in found:
+                    print(f"found after write: {target}")
+                else:
+                    print(f"warning: new MAC {target} not seen in post-write scan",
+                          file=sys.stderr)
+            else:
+                new_macs = sorted(found - snapshot)
+                if new_macs:
+                    print(f"new MAC(s) after clean: {', '.join(new_macs)}")
+                else:
+                    print("warning: no new MAC seen in post-write scan", file=sys.stderr)
+        except Exception as e:
+            print(f"warning: post-write scan failed: {e}", file=sys.stderr)
+    return 0
+
+
+def _print_mi_show(blocks: dict[int, bytes]) -> None:
+    if 0x10 in blocks and len(blocks[0x10]) >= 8:
+        b = blocks[0x10]
+        mac = ":".join(f"{x:02X}" for x in reversed(b[:6]))
+        print(f"mac: {mac} rand={b[6:8].hex()}")
+    else:
+        print("mac: absent")
+    if 0x11 in blocks:
+        raw = blocks[0x11]
+        text = raw[1:].decode("utf-8", "replace").strip("\x00") if raw else ""
+        if text and all(32 <= ord(c) < 127 for c in text):
+            print(f"devname: {text}")
+        else:
+            print(f"devname=set ({len(raw)} bytes)")
+    else:
+        print("devname: absent")
+    for cmd_id, label in ((0x12, "token+bindkey"), (0x13, "cfg"), (0x14, "deleted-marks")):
+        if cmd_id in blocks:
+            print(f"{label}=set ({len(blocks[cmd_id])} bytes)")
+        else:
+            print(f"{label}=absent")
+
+
+def _run_mi_keys(args, make_client, inventory_dir: Path) -> int:
+    mac = args.mac.upper()
+    action = ("show" if args.show else "write" if args.write else
+              "erase" if args.erase else "restore")
+
+    # Resolve/validate secrets BEFORE any connection for --write.
+    token_hex = bind_hex = None
+    if action == "write":
+        try:
+            secrets = load_secrets_for_mac(inventory_dir, mac)
+            encode_xiaomi_keys(secrets["xiaomi_token"], secrets["xiaomi_bindkey"])
+        except (InventoryError, CodecError, KeyError) as e:
+            print(f"mi-keys: {e}", file=sys.stderr)
+            return 2
+        token_hex, bind_hex = secrets["xiaomi_token"], secrets["xiaomi_bindkey"]
+        if not args.yes:
+            print("would send 0x12 token+bindkey (12+16 bytes)")
+            return 2
+    elif action in ("erase", "restore") and not args.yes:
+        print(f"would send: {'17' if action == 'erase' else '16'}")
+        return 2
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            if action == "show":
+                return await client.read_mi_keys_all()
+            if action == "write":
+                await client.write_no_reply(MTU_EXCHANGE)
+                await client.write_no_reply(encode_xiaomi_keys(token_hex, bind_hex))
+                return await client.read_mi_keys_all()
+            if action == "erase":
+                await client.write_no_reply(b"\x17")
+                return await client.read_mi_keys_all()
+            await client.write_no_reply(b"\x16")  # restore: single attempt, never retried
+            return await client.read_mi_keys_all()
+        finally:
+            await client.close()
+
+    try:
+        blocks = asyncio.run(_go())
+    except MiKeysIncomplete as e:
+        print(f"mi-keys: {mac} readback incomplete; unknown outcome — re-check manually",
+              file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"mi-keys: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if blocks is None:
+        print(f"mi-keys: {mac} unreachable", file=sys.stderr)
+        return 2
+    if action == "write" and 0x12 not in blocks:
+        print("mi-keys: write not confirmed on readback — unknown outcome — re-check manually",
+              file=sys.stderr)
+        return 2
+    if action == "erase" and 0x12 in blocks:
+        print("mi-keys: token+bindkey still present after erase — unknown outcome — re-check manually",
+              file=sys.stderr)
+        return 2
+    if action == "restore" and 0x12 not in blocks:
+        print("mi-keys: restore not confirmed on readback — unknown outcome — re-check manually",
+              file=sys.stderr)
+        return 2
+    _print_mi_show(blocks)
+    return 0
+
+
+def _run_defaults(args, make_client) -> int:
+    if not args.yes:
+        print("would send: 56")
+        return 2
+    mac = args.mac.upper()
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            await client.write_no_reply(b"\x56")
+            reply = await client.transport.read_reply(0x55, 3.0)
+            return parse_cfg55(reply)
+        finally:
+            await client.close()
+
+    try:
+        cfg = asyncio.run(_go())
+    except Exception as e:
+        print(f"defaults: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if cfg is None:
+        print(f"defaults: {mac} unreachable", file=sys.stderr)
+        return 2
+    print(f"defaults restored: adv_type={cfg.get('advertising_type')} "
+          f"adv_ms={cfg.get('advertising_interval_ms')} crypto={cfg.get('adv_crypto')}")
+    print("warning: device_config was reset; inventory sections may drift (check to see)")
+    return 0
+
+
+def _run_reboot(args, make_client) -> int:
+    return _run_gated_write(args, make_client, b"\x72", "reboot", gate=False)
+
+
+def _run_lr_reset(args, make_client) -> int:
+    mac = args.mac.upper()
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            before = await client.read_state(include_bindkey=False)
+            await client.write_no_reply(b"\xdd")
+            reply = await client.transport.read_reply(0x55, 3.0)
+            after = parse_cfg55(reply)
+            return (before.get("device_config") or {}), after
+        finally:
+            await client.close()
+
+    try:
+        result = asyncio.run(_go())
+    except Exception as e:
+        print(f"lr-reset: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if result is None:
+        print(f"lr-reset: {mac} unreachable", file=sys.stderr)
+        return 2
+    before, after = result
+    print(f"bt5phy {before.get('bt5phy')}->{after.get('bt5phy')} "
+          f"longrange {before.get('longrange')}->{after.get('longrange')} "
+          "(persisted; device reboots on disconnect if bits changed)")
+    return 0
+
+
 def _run_discover(args, discover_fn) -> int:
     rows = discover_fn(args.timeout)
     rows.sort(key=lambda r: (r.get("rssi") is None, -(r.get("rssi") or -999)))
@@ -555,6 +792,34 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     sd.add_argument("--mac", required=True)
     sd.add_argument("--yes", action="store_true")
 
+    mp = sub.add_parser("mac", help="get/set/clean device MAC (--yes required for writes)")
+    mp.add_argument("--mac", required=True)
+    mp.add_argument("--set", dest="mac_set", help="new MAC AA:BB:CC:DD:EE:FF")
+    mp.add_argument("--rand", help="2-byte rand MAC hex (with --set)")
+    mp.add_argument("--clean", action="store_true")
+    mp.add_argument("--yes", action="store_true")
+    mp.add_argument("--no-scan", action="store_true")
+
+    mk = sub.add_parser("mi-keys", help="Xiaomi Mi keys: show/write/erase/restore (masked)")
+    mk.add_argument("--mac", required=True)
+    grp = mk.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--show", action="store_true")
+    grp.add_argument("--write", action="store_true")
+    grp.add_argument("--erase", action="store_true")
+    grp.add_argument("--restore", action="store_true")
+    mk.add_argument("--yes", action="store_true")
+    mk.add_argument("--inventory", default=None)
+
+    dfp = sub.add_parser("defaults", help="reset device_config to factory defaults (--yes required)")
+    dfp.add_argument("--mac", required=True)
+    dfp.add_argument("--yes", action="store_true")
+
+    rb = sub.add_parser("reboot", help="flag reboot on disconnect (0x72)")
+    rb.add_argument("--mac", required=True)
+
+    lr = sub.add_parser("lr-reset", help="reset Long Range / BT5 PHY persisted bits (0xDD)")
+    lr.add_argument("--mac", required=True)
+
     args = p.parse_args(argv)
     if args.cmd == "discover":
         return _run_discover(args, discover_fn)
@@ -572,6 +837,22 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
         return _run_gated_write(args, make_client, bytes([0x45, args.value]), "trg-out", gate=False)
     if args.cmd == "sensor-default":
         return _run_sensor_default(args, make_client)
+    if args.cmd == "mac":
+        return _run_mac(args, make_client, discover_fn)
+    if args.cmd == "mi-keys":
+        try:
+            fleet_config = load_config()
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return 2
+        inv_dir = Path(args.inventory or fleet_config.inventory or default_inventory_dir())
+        return _run_mi_keys(args, make_client, inv_dir)
+    if args.cmd == "defaults":
+        return _run_defaults(args, make_client)
+    if args.cmd == "reboot":
+        return _run_reboot(args, make_client)
+    if args.cmd == "lr-reset":
+        return _run_lr_reset(args, make_client)
     try:
         fleet_config = load_config()
     except ConfigError as e:
