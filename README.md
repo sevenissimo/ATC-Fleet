@@ -35,17 +35,22 @@ debug = false
 ```
 
 Precedence: CLI flag > environment variable > config file > built-in
-default. The firmware-version cache stays in the XDG cache directory
-(`~/.cache/atc-fleet/`).
+default. Without any of these, the fleet inventory is expected at
+`$XDG_CONFIG_HOME/atc-fleet/inventory/` (default
+`~/.config/atc-fleet/inventory/`) — real fleet files therefore live
+outside the repository; the repo-root `inventory/` directory only
+holds the tracked `*.example.yaml` templates. The firmware-version
+cache stays in the XDG cache directory (`~/.cache/atc-fleet/`).
 
 ## Inventory (local only — never commit)
 
 The tracked tree ships placeholders only (`inventory/common.example.yaml`,
-`inventory/secrets.example.yaml`). Your real inventory stays local and is
-gitignored (`inventory/*` except the examples):
+`inventory/secrets.example.yaml`). Your real inventory lives outside the
+repository in the XDG inventory directory
+(`~/.config/atc-fleet/inventory/` by default):
 
 ```
-inventory/
+~/.config/atc-fleet/inventory/
   common.yaml          # fleet-wide desired state
   <MAC without colons>.yaml   # per device: extends common.yaml + overrides
   secrets.yaml         # per-device bindkeys (chmod 600, NEVER commit)

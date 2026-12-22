@@ -26,10 +26,11 @@ identifiers live only in the owner's local, gitignored inventory.
 - Never print a bindkey or token in chat, logs, or CLI output. Report only
   its state: `match` / `differ` / `missing` / `set` / `zero`.
 - Bindkeys are extracted **from the devices** on first capture into the
-  local, gitignored `inventory/secrets.yaml` (mode 0600). That is the
-  source of truth. Receiver-side copies (e.g. Home Assistant, where only
-  hashes or stale values may be available) are only a local cross-check
-  by the owner; stale keys are never trusted.
+  local `secrets.yaml` (mode 0600) inside the XDG inventory directory
+  (`~/.config/atc-fleet/inventory/`), which is outside the repository.
+  That is the source of truth. Receiver-side copies (e.g. Home Assistant,
+  where only hashes or stale values may be available) are only a local
+  cross-check by the owner; stale keys are never trusted.
 - An all-zero bindkey readback means "unset" (the device lost it), never a
   usable key; the tool rejects it.
 

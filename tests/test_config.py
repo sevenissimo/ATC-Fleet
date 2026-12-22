@@ -71,6 +71,16 @@ def factory(t):
     return lambda mac: DeviceClient(t)
 
 
+def test_cli_defaults_to_xdg_inventory_dir(tmp_path, monkeypatch):
+    # No config file at all: inventory is found under $XDG_CONFIG_HOME/atc-fleet/inventory/
+    inv = make_inv(tmp_path / "xdgcfg" / "atc-fleet" / "inventory")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdgcfg"))
+    monkeypatch.delenv("ATC_FLEET_NO_VERSION_CHECK", raising=False)
+    t = FakeTransport(replies())
+    rc = main(["check", MAC], make_client=factory(t), version_checker=StubChecker())
+    assert rc in (0, 1)  # inventory found via XDG default, not rc=2 load error
+
+
 def test_cli_uses_config_inventory_when_flag_omitted(tmp_path, monkeypatch):
     inv = make_inv(tmp_path / "inv")
     cfgdir = tmp_path / "cfg"

@@ -31,6 +31,11 @@ def default_config_path() -> Path:
     return root / "atc-fleet" / "config.toml"
 
 
+def default_inventory_dir() -> Path:
+    """Default fleet inventory location: $XDG_CONFIG_HOME/atc-fleet/inventory/."""
+    return default_config_path().parent / "inventory"
+
+
 def load_config(path: Path | None = None) -> FleetConfig:
     path = path or default_config_path()
     if not path.exists():

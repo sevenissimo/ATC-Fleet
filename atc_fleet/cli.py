@@ -13,7 +13,7 @@ import yaml
 
 from .client import BleakTransport, DeviceClient, MemoIncomplete, ReplyTimeout
 from .codec import encode_extdata
-from .config import ConfigError, FleetConfig, load_config
+from .config import ConfigError, FleetConfig, default_inventory_dir, load_config
 from .engine import LYWSD03_HW_IDS
 from .diff import render_diff
 from .engine import apply_device, check_device, firmware_warning
@@ -578,7 +578,7 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
         print(f"config error: {e}", file=sys.stderr)
         return 2
     if getattr(args, "inventory", None) is None and hasattr(args, "inventory"):
-        args.inventory = fleet_config.inventory or "inventory"
+        args.inventory = fleet_config.inventory or str(default_inventory_dir())
     enabled, force_banner = _version_settings(args, tty=stderr_isatty, config=fleet_config)
     checker = version_checker
     if checker is None and enabled:
