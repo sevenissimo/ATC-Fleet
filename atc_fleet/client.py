@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from typing import Protocol
 
-from .codec import MTU_EXCHANGE, CodecError, encode_xiaomi_keys
+from .codec import (
+    MTU_EXCHANGE, CodecError, encode_xiaomi_keys, parse_devinfo,
+    parse_measure, parse_memo_reply,
+)
 from .commands import REGISTRY
 
 CFG_CHAR = "00001f1f-0000-1000-8000-00805f9b34fb"
@@ -17,6 +20,14 @@ class ReplyTimeout(TimeoutError):
 
 class DeviceUnreachable(ConnectionError):
     pass
+
+
+class MemoIncomplete(Exception):
+    """Memo stream ended early; `partial` holds the records already read."""
+
+    def __init__(self, partial: list[dict]):
+        super().__init__(f"memo stream incomplete after {len(partial)} records")
+        self.partial = partial
 
 
 class Transport(Protocol):
@@ -158,11 +169,27 @@ class DeviceClient:
         assert last is not None
         raise last
 
-    async def read_state(self, *, include_bindkey: bool = True) -> dict:
+    async def read_devinfo(self, timeout: float = 1.5) -> dict | None:
+        """Best-effort 0x00 read: None on timeout/parse error (old firmware)."""
+        try:
+            await self.transport.write(b"\x00")
+            reply = await self.transport.read_reply(0x00, timeout)
+            return parse_devinfo(reply)
+        except Exception:
+            return None
+
+    async def read_state(self, *, include_bindkey: bool = True, sections=()) -> dict:
         state: dict = {"_raw": {}}
+        devinfo = await self.read_devinfo()
+        if devinfo is not None:
+            state["devinfo"] = devinfo
         jobs = [("device_config", b"\x55"), ("comfort", b"\x20"), ("name", b"\x01")]
         if include_bindkey:
             jobs.append(("bthome_bindkey", b"\x18"))
+        for sec in sections:  # Phase B declared sections, best-effort reads
+            if sec in REGISTRY and REGISTRY[sec].parse is not None and sec not in (
+                    "device_config", "comfort", "name", "bthome_bindkey"):
+                jobs.append((sec, bytes([REGISTRY[sec].cmd_id])))
         for section, payload in jobs:
             spec = REGISTRY[section]
             try:
@@ -170,6 +197,9 @@ class DeviceClient:
             except ReplyTimeout:
                 if section == "bthome_bindkey":
                     state["_secret_bthome_bindkey"] = None
+                    continue
+                if section in sections:
+                    state.setdefault("_parse_errors", {})[section] = "no reply"
                     continue
                 raise
             state["_raw"][spec.cmd_id] = reply
@@ -184,6 +214,49 @@ class DeviceClient:
             else:
                 state[section] = parsed
         return state
+
+    async def read_memo(self, count: int, start: int = 0, timeout: float = 10.0) -> list[dict]:
+        import struct as _struct
+        payload = bytes([0x35]) + _struct.pack("<HH", count & 0xFFFF, start & 0xFFFF)
+        await self.transport.write(payload)
+        records: list[dict] = []
+        try:
+            while len(records) < count:
+                reply = await self.transport.read_reply(0x35, timeout)
+                record = parse_memo_reply(reply)  # CodecError on garbage
+                if record is None:
+                    return records
+                records.append(record)
+            return records
+        except (ReplyTimeout, CodecError) as e:
+            raise MemoIncomplete(records) from e
+
+    async def listen_measures(self, duration_s: float, on_record) -> int:
+        """Stream measures; returns count of unparseable frames seen."""
+        import time as _time
+        await self.transport.write(b"\x33\xff")
+        deadline = _time.monotonic() + duration_s
+        failures = 0
+        try:
+            while True:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    reply = await self.transport.read_reply(0x33, max(0.1, remaining))
+                except ReplyTimeout:
+                    break
+                try:
+                    on_record(parse_measure(reply))
+                except CodecError:
+                    failures += 1
+                    continue
+        finally:
+            try:
+                await self.transport.write(b"\x33\x00")
+            except Exception:
+                pass
+        return failures
 
     async def write_no_reply(self, payload: bytes) -> None:
         await self.transport.write(payload)

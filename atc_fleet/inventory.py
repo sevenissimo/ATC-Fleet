@@ -15,7 +15,7 @@ from .codec import (
 )
 
 MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-SECTION_KEYS = {"device_config", "comfort"}
+SECTION_KEYS = {"device_config", "comfort", "sensor", "trg", "clock", "trsc"}
 _DEVICE_CONFIG_KEYS = set(_CFG55_KEYS)
 _COMFORT_KEYS = {"temp_lo_c", "temp_hi_c", "humi_lo_pct", "humi_hi_pct"}
 _SECRET_KEYS = {"bthome_bindkey", "xiaomi_token", "xiaomi_bindkey"}
@@ -67,8 +67,65 @@ def _check_keys(container: str, data: dict, allowed: set[str], ctx: str):
         raise InventoryError(f"{ctx}: unknown {container} keys: {sorted(bad)}")
 
 
+_SENSOR_KEYS = {"temp_k", "humi_k", "temp_z_c", "humi_z_pct"}
+_TRG_KEYS = {"temp_threshold_c", "humidity_threshold_pct", "temp_hysteresis_c",
+             "humidity_hysteresis_pct", "reed_mode", "reed_invert", "reed_report_s"}
+_CLOCK_KEYS = {"delta"}
+_TRSC_KEYS = {"interval_s", "mac"}
+
+
+def _num(ctx: str, sec: str, key: str, v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError) as e:
+        raise InventoryError(f"{ctx}: {sec}.{key}={v!r} is not a number") from e
+
+
 def _validate_sections(sections: dict, ctx: str):
     _check_keys("section", sections, SECTION_KEYS, ctx)
+    for sec, allowed in (("sensor", _SENSOR_KEYS), ("trg", _TRG_KEYS),
+                         ("clock", _CLOCK_KEYS), ("trsc", _TRSC_KEYS)):
+        vals = sections.get(sec, {})
+        if not isinstance(vals, dict):
+            raise InventoryError(f"{ctx}: {sec} must be a mapping")
+        _check_keys(sec, vals, allowed, ctx)
+    def _int_field(sec: str, key: str, v) -> int:
+        f = _num(ctx, sec, key, v)
+        if f != int(f):
+            raise InventoryError(f"{ctx}: {sec}.{key}={v!r} must be an integer")
+        return int(f)
+
+    sen = sections.get("sensor", {})
+    for k in ("temp_k", "humi_k"):
+        if k in sen and not (0 < _num(ctx, "sensor", k, sen[k]) <= 42949672.95):
+            raise InventoryError(f"{ctx}: sensor.{k} out of range (0, 42949672.95]")
+    if "temp_z_c" in sen and not (-300 <= _num(ctx, "sensor", "temp_z_c", sen["temp_z_c"]) <= 300):
+        raise InventoryError(f"{ctx}: sensor.temp_z_c out of range -300..300")
+    if "humi_z_pct" in sen and not (-100 <= _num(ctx, "sensor", "humi_z_pct", sen["humi_z_pct"]) <= 100):
+        raise InventoryError(f"{ctx}: sensor.humi_z_pct out of range -100..100")
+    trg = sections.get("trg", {})
+    if "reed_mode" in trg and trg["reed_mode"] not in ("none", "switch", "counter", "connect"):
+        raise InventoryError(f"{ctx}: trg.reed_mode={trg['reed_mode']!r} "
+                             "(expected none|switch|counter|connect)")
+    if "temp_threshold_c" in trg and not (-40 <= _num(ctx, "trg", "temp_threshold_c", trg["temp_threshold_c"]) <= 125):
+        raise InventoryError(f"{ctx}: trg.temp_threshold_c out of range -40..125")
+    if "humidity_threshold_pct" in trg and not (0 <= _num(ctx, "trg", "humidity_threshold_pct", trg["humidity_threshold_pct"]) <= 100):
+        raise InventoryError(f"{ctx}: trg.humidity_threshold_pct out of range 0..100")
+    if "temp_hysteresis_c" in trg and not (-327.67 <= _num(ctx, "trg", "temp_hysteresis_c", trg["temp_hysteresis_c"]) <= 327.67):
+        raise InventoryError(f"{ctx}: trg.temp_hysteresis_c out of i16 x0.01 range")
+    if "humidity_hysteresis_pct" in trg and not (-327.67 <= _num(ctx, "trg", "humidity_hysteresis_pct", trg["humidity_hysteresis_pct"]) <= 327.67):
+        raise InventoryError(f"{ctx}: trg.humidity_hysteresis_pct out of i16 x0.01 range")
+    if "reed_report_s" in trg and not (0 <= _int_field("trg", "reed_report_s", trg["reed_report_s"]) <= 65535):
+        raise InventoryError(f"{ctx}: trg.reed_report_s out of u16 range")
+    clk = sections.get("clock", {})
+    if "delta" in clk and not (-32768 <= _int_field("clock", "delta", clk["delta"]) <= 32767):
+        raise InventoryError(f"{ctx}: clock.delta out of i16 range")
+    trsc = sections.get("trsc", {})
+    if trsc:
+        if "mac" in trsc and not MAC_RE.match(str(trsc["mac"])):
+            raise InventoryError(f"{ctx}: trsc.mac={trsc['mac']!r} is not a MAC address")
+        if "interval_s" in trsc and not (0 <= _int_field("trsc", "interval_s", trsc["interval_s"]) <= 4294967295):
+            raise InventoryError(f"{ctx}: trsc.interval_s out of u32 range")
     dc = sections.get("device_config", {})
     if not isinstance(dc, dict):
         raise InventoryError(f"{ctx}: device_config must be a mapping")
@@ -166,6 +223,9 @@ def load_inventory(directory: str | Path) -> dict[str, DeviceDesired]:
         raise InventoryError(f"missing common.yaml in {directory} "
                              "(create it via `atc-fleet capture` or from common.example.yaml)")
     common = _load_yaml(common_path)
+    if "trsc" in common:
+        raise InventoryError("common.yaml: trsc is a per-device section only "
+                             "(declare it in <MAC>.yaml, never in common.yaml)")
     _validate_sections(common, "common.yaml")
 
     secrets: dict = {}

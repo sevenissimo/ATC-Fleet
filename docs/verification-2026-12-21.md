@@ -86,6 +86,24 @@ anywhere in this tool or in verification.
   same exit code.
 - The 24 h cache file was created outside the repository with the
   latest release version fetched from upstream `firmware.json`.
+
+## Phase B hardware verification
+
+- `info` read-only pass works on the fleet (devinfo, internal I2C
+  addresses, sensor/flash IDs, I2C scan).
+- Sensor precondition (0x25): captured coefficients on all five sensors
+  match the firmware defaults exactly for their detected sensor types
+  (SHT4x: temp_k 17500, humi_k 12500, temp_z -4500, humi_z -600;
+  SHTC3: 17500/10000/-4500/0). Declarative sensor writes are therefore
+  allowed behind `--allow-sensor-writes`.
+- Read-only TRG/clock/TrSc reads, a short live-listen and a short memo
+  download all succeeded on the test sensor. Memo timestamps follow
+  the device clock (never re-set recently, so their epoch origin is
+  arbitrary; relative deltas are consistent — CSV conversion is
+  faithful to device time).
+- One-device reversible write trials (sensor zero offset −0.1 °C,
+  clock delta, TRG threshold): each applied, verified converged on
+  re-read, then restored to the previous value.
 - [ ] Bindkeys are extracted from the devices on first capture (source of
       truth; an all-zero readback counts as "unset" and is rejected, never
       written). The owner cross-checks extracted values locally against

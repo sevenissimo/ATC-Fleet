@@ -288,3 +288,264 @@ def encode_xiaomi_keys(token_hex: str, bind_hex: str) -> bytes:
 
 
 MTU_EXCHANGE = b"\x71\x20"
+
+# dev_services_t bit order (firmware src/inc/cmd_parser.h)
+SERVICE_BITS: dict[str, int] = {
+    name: 1 << i for i, name in enumerate([
+        "ota", "ota_ext", "pincode", "bindkey", "history", "screen",
+        "long_range", "ths", "rds", "key", "out_pins", "inp_pins",
+        "time_adj", "hadr_clock", "th_trg",
+    ])
+}
+
+
+def service_names(mask: int) -> list[str]:
+    return [name for name, bit in SERVICE_BITS.items() if mask & bit]
+
+
+def parse_devinfo(data: bytes) -> dict:
+    import struct
+    if len(data) < 12 or data[0] != 0x00:
+        raise CodecError(f"bad 0x00 reply (len={len(data)})")
+    hw, sw, spec, services = struct.unpack_from("<HHHI", data, 2)
+    return {
+        "revision": data[1],
+        "hw_version": hw,
+        "sw_version": sw,
+        "sensor1": spec & 0xFF,
+        "sensor2": (spec >> 8) & 0xFF,
+        "services": services,
+        "services_named": service_names(services),
+        "bsensors": struct.unpack_from("<I", data, 12)[0] if len(data) >= 16 else None,
+    }
+
+
+def parse_internal_addrs(data: bytes) -> dict:
+    if len(data) < 3 or data[0] != 0x02:
+        raise CodecError("bad 0x02 reply")
+
+    def _addr(b: int) -> int | None:
+        return (b >> 1) if b else None
+
+    out = {"sensor_i2c": _addr(data[1]), "lcd_i2c": _addr(data[2]), "rtc_i2c": None}
+    if len(data) >= 4:
+        out["rtc_i2c"] = _addr(data[3])
+    return out
+
+
+def parse_sensor_id(data: bytes) -> int:
+    import struct
+    if len(data) < 5 or data[0] != 0x05:
+        raise CodecError("bad 0x05 reply")
+    return struct.unpack_from("<I", data, 1)[0]
+
+
+def parse_flash_id(data: bytes) -> str:
+    if len(data) < 4 or data[0] != 0x06:
+        raise CodecError("bad 0x06 reply")
+    return data[1:4].hex()
+
+
+def parse_sensor_cfg(data: bytes) -> dict:
+    import struct
+    if len(data) < 14 or data[0] not in (0x25, 0x26):
+        raise CodecError(f"bad sensor-cfg reply (len={len(data)}, head={data[0] if data else None})")
+    temp_k, humi_k, temp_z, humi_z, sid = struct.unpack_from("<IIhhI", data, 1)
+    return {
+        "temp_k_stored": temp_k, "humi_k_stored": humi_k,
+        "temp_z_stored": temp_z, "humi_z_stored": humi_z,
+        "temp_k": temp_k / 100.0, "humi_k": humi_k / 100.0,
+        "temp_z_c": temp_z / 100.0, "humi_z_pct": humi_z / 100.0,
+        "_id": sid,
+        "_i2c_addr": data[17] if len(data) >= 18 else None,
+        "_sentype": data[18] if len(data) >= 19 else None,
+    }
+
+
+def encode_sensor_cfg(current: dict, overlay: dict) -> bytes:
+    import struct
+    merged = {k: v for k, v in current.items() if not k.startswith("_")}
+    merged.update(overlay)
+    tk = round(float(merged["temp_k"]) * 100)
+    hk = round(float(merged["humi_k"]) * 100)
+    tz = round(float(merged["temp_z_c"]) * 100)
+    hz = round(float(merged["humi_z_pct"]) * 100)
+    if not (0 < tk <= 0xFFFFFFFF and 0 < hk <= 0xFFFFFFFF):
+        raise CodecError("sensor k coefficients out of u32 range (must be > 0)")
+    if not (-32768 <= tz <= 32767 and -32768 <= hz <= 32767):
+        raise CodecError("sensor z offsets out of i16 range")
+    return bytes([0x25]) + struct.pack("<IIhh", tk, hk, tz, hz)
+
+
+def sensor_defaults_match(captured_stored: dict, expected_stored: dict) -> bool:
+    keys = ("temp_k_stored", "humi_k_stored", "temp_z_stored", "humi_z_stored")
+    return all(captured_stored.get(k) == expected_stored.get(k) for k in keys)
+
+
+REED_MODES = {0: "none", 1: "switch", 2: "counter", 3: "connect"}
+_REED_CODES = {v: k for k, v in REED_MODES.items()}
+
+
+def parse_trg(data: bytes, ver: int | None = None) -> dict:
+    import struct
+    if len(data) < 8 or data[0] != 0x44:
+        raise CodecError(f"bad 0x44 reply (len={len(data)})")
+    body = len(data) - 1  # webapp `len` semantics (after cmd)
+    thr, hm = struct.unpack_from("<hh", data, 1)
+    out: dict = {
+        "temp_threshold_c": thr / 100.0,
+        "humidity_threshold_pct": hm / 100.0,
+    }
+    if body >= 9:
+        hst, hm_hst = struct.unpack_from("<hh", data, 5)
+        out["temp_hysteresis_c"] = hst / 100.0
+        out["humidity_hysteresis_pct"] = hm_hst / 100.0
+        if body >= 12:
+            rpint, rds = struct.unpack_from("<HB", data, 9)
+            out["reed_report_s"] = rpint
+            out["reed_mode"] = REED_MODES.get(rds & 3, "none")
+            out["reed_invert"] = bool(rds & 0x10)
+            out["_rds_raw"] = rds
+            out["_flg"] = data[12] if len(data) >= 13 else 0
+        else:
+            out["_flg"] = data[9] if len(data) >= 10 else 0
+    else:
+        out["temp_hysteresis_c"] = _s8(data[5]) / 10.0
+        out["humidity_hysteresis_pct"] = _s8(data[6]) / 10.0
+        out["_flg"] = data[7]
+    if ver is not None:
+        out["_ver"] = ver
+    return out
+
+
+def encode_trg(current: dict, overlay: dict, ver: int) -> bytes:
+    import struct
+    merged = {k: v for k, v in current.items() if not k.startswith("_")}
+    merged.update(overlay)
+    thr = round(float(merged["temp_threshold_c"]) * 100)
+    hm = round(float(merged["humidity_threshold_pct"]) * 100)
+    for label, v in (("temp_threshold_c", thr), ("humidity_threshold_pct", hm)):
+        if not -32768 <= v <= 32767:
+            raise CodecError(f"trg.{label} out of i16 x0.01 range")
+    if ver >= 0x37:
+        hst = round(float(merged["temp_hysteresis_c"]) * 100)
+        hm_hst = round(float(merged["humidity_hysteresis_pct"]) * 100)
+        for label, v in (("temp_hysteresis_c", hst), ("humidity_hysteresis_pct", hm_hst)):
+            if not -32768 <= v <= 32767:
+                raise CodecError(f"trg.{label} out of i16 x0.01 range")
+        rpint = int(merged.get("reed_report_s", 3600))
+        if not 0 <= rpint <= 65535:
+            raise CodecError("trg.reed_report_s out of u16 range")
+        # Preserve unmodeled rds bits (mode2, invert2) from the live reply;
+        # overlay only the modeled bits it actually declares.
+        rds = int(current.get("_rds_raw", 0)) & 0xFF
+        if "reed_mode" in overlay:
+            mode_name = overlay["reed_mode"]
+            if mode_name not in _REED_CODES:
+                raise CodecError(f"unknown reed_mode {mode_name!r}")
+            rds = (rds & ~0x03) | _REED_CODES[mode_name]
+        if ver >= 0x39 and "reed_invert" in overlay:
+            rds = (rds | 0x10) if overlay["reed_invert"] else (rds & ~0x10)
+        return bytes([0x44]) + struct.pack("<hhhhHB", thr, hm, hst, hm_hst, rpint, rds)
+    if ver >= 0x26:
+        hst = round(float(merged["temp_hysteresis_c"]) * 100)
+        hm_hst = round(float(merged["humidity_hysteresis_pct"]) * 100)
+        if not (-32768 <= hst <= 32767 and -32768 <= hm_hst <= 32767):
+            raise CodecError("trg hysteresis out of i16 x0.01 range")
+        return bytes([0x44]) + struct.pack("<hhhh", thr, hm, hst, hm_hst)
+    hst10 = round(float(merged["temp_hysteresis_c"]) * 10)
+    hm_hst10 = round(float(merged["humidity_hysteresis_pct"]) * 10)
+    if not (-128 <= hst10 <= 127 and -128 <= hm_hst10 <= 127):
+        raise CodecError("trg hysteresis out of i8 x0.1 range (pre-0x26 shape)")
+    return bytes([0x44]) + struct.pack("<hhbb", thr, hm, hst10, hm_hst10)
+
+
+def parse_clock_delta(data: bytes) -> int:
+    import struct
+    if len(data) < 5 or data[0] != 0x24:
+        raise CodecError("bad 0x24 reply")
+    step = struct.unpack_from("<I", data, 1)[0]
+    return step - 16000000
+
+
+def encode_clock_delta(delta: int) -> bytes:
+    import struct
+    if not -32768 <= int(delta) <= 32767:
+        raise CodecError("clock delta out of i16 range")
+    return bytes([0x24]) + struct.pack("<h", int(delta))
+
+
+def parse_trsc(data: bytes) -> dict:
+    import struct
+    if len(data) < 11 or data[0] != 0x21:
+        raise CodecError("bad 0x21 reply")
+    interval = struct.unpack_from("<I", data, 1)[0]
+    mac_bytes = data[5:11]
+    mac = ":".join(f"{b:02X}" for b in reversed(mac_bytes))
+    return {"interval_s": interval, "mac": mac}
+
+
+def encode_trsc(interval_s: int, mac: str) -> bytes:
+    import struct
+    parts = mac.upper().split(":")
+    if len(parts) != 6:
+        raise CodecError(f"bad MAC {mac!r}")
+    try:
+        rev = bytes(reversed([int(p, 16) for p in parts]))
+    except ValueError as e:
+        raise CodecError(f"bad MAC {mac!r}") from e
+    return bytes([0x21]) + struct.pack("<I", int(interval_s)) + rev
+
+
+EXTDATA_UNSUPPORTED_HW = {9, 12, 49, 62}
+
+
+def parse_extdata(data: bytes, hw_id: int | None = None) -> dict:
+    import struct
+    if hw_id in EXTDATA_UNSUPPORTED_HW:
+        raise CodecError(f"ext-data format for HW id {hw_id} not implemented")
+    if len(data) < 8 or data[0] != 0x22:
+        raise CodecError("bad 0x22 reply")
+    big, small, vtime, flg = struct.unpack_from("<hhHB", data, 1)
+    return {"big": big / 10.0, "small": small, "valid_s": vtime, "flags": flg}
+
+
+def encode_extdata(big: float, small: int, valid_s: int, flags: int = 0) -> bytes:
+    import struct
+    big10 = round(float(big) * 10)
+    if not -32768 <= big10 <= 32767:
+        raise CodecError("ext-data big out of i16 x0.1 range")
+    if not -32768 <= int(small) <= 32767:
+        raise CodecError("ext-data small out of i16 range")
+    if not 0 <= int(valid_s) <= 65535:
+        raise CodecError("ext-data valid_s out of u16 range")
+    return bytes([0x22]) + struct.pack("<hhHB", big10, int(small), int(valid_s), int(flags) & 0xFF)
+
+
+def parse_measure(data: bytes) -> dict:
+    """Standard 0x33 live-measure frame (webapp offsets)."""
+    import struct
+    if len(data) < 10 or data[0] != 0x33:
+        raise CodecError(f"bad 0x33 measure frame (len={len(data)})")
+    vbat, temp, humi, count = struct.unpack_from("<HhHH", data, 1)
+    return {"vbat_mv": vbat, "temp_c": temp / 100.0, "humidity_pct": humi / 100.0,
+            "count": count, "flags": data[9]}
+
+
+def parse_memo_reply(data: bytes) -> dict | None:
+    """0x35 record (13B), end marker (3B: cmd+count), else CodecError."""
+    import struct
+    if len(data) == 3 and data[0] == 0x35:
+        return None
+    if len(data) != 13 or data[0] != 0x35:
+        raise CodecError(f"bad 0x35 memo reply (len={len(data)})")
+    cnt, ts, temp, humi, vbat = struct.unpack_from("<HIhHH", data, 1)
+    return {"count": cnt, "timestamp": ts, "temp_c": temp / 100.0,
+            "humidity_pct": humi / 100.0, "battery_mv": vbat}
+
+
+def parse_i2c_scan(data: bytes) -> list[int]:
+    # Firmware walks even (left-shifted) addresses; normalize like 0x02.
+    if not data or data[0] != 0x03:
+        raise CodecError("bad 0x03 reply")
+    return [b >> 1 for b in data[1:] if b]

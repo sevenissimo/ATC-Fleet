@@ -11,7 +11,9 @@ from typing import Callable
 
 import yaml
 
-from .client import BleakTransport, DeviceClient
+from .client import BleakTransport, DeviceClient, MemoIncomplete, ReplyTimeout
+from .codec import encode_extdata
+from .engine import LYWSD03_HW_IDS
 from .diff import render_diff
 from .engine import apply_device, check_device, firmware_warning
 from .version_check import VersionChecker, default_cache_path
@@ -112,8 +114,11 @@ def _run_check_apply(args, make_client, *, apply: bool, latest_fw: int | None = 
             print(f"{mac} config-error: MAC not in inventory")
             code = max(code, 2)
             continue
-        coro = (apply_device(inv[mac], make_client, set_time=args.set_time, latest_fw=latest_fw) if apply
-                else check_device(inv[mac], make_client, latest_fw=latest_fw))
+        allow_sensor = getattr(args, "allow_sensor_writes", False)
+        coro = (apply_device(inv[mac], make_client, set_time=args.set_time, latest_fw=latest_fw,
+                             sensor_writes_allowed=allow_sensor) if apply
+                else check_device(inv[mac], make_client, latest_fw=latest_fw,
+                                  sensor_writes_allowed=allow_sensor))
         report = asyncio.run(coro)
         _print_report(report, force_banner=force_banner, stderr_isatty=stderr_isatty)
         code = max(code, EXIT_FOR_STATUS.get(report.status, 2))
@@ -211,6 +216,244 @@ def _run_dump(args, make_client, *, latest_fw: int | None = None,
     return 0
 
 
+async def _connect(make_client, mac: str):
+    client = make_client(mac)
+    if not await client.open():
+        return None
+    return client
+
+
+def _run_info(args, make_client) -> int:
+    from .commands import REGISTRY
+
+    mac = args.mac.upper()
+
+    async def _grab():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            out: dict = {}
+            for sec in ("devinfo", "internal_addrs", "sensor_id", "flash_id", "i2c_scan"):
+                spec = REGISTRY[sec]
+                try:
+                    reply = await client.request(bytes([spec.cmd_id]), spec.cmd_id,
+                                                 timeout=3.0, retries=1)
+                    out[sec] = spec.parse(reply)
+                except Exception:
+                    out[sec] = None
+            return out
+        finally:
+            await client.close()
+
+    try:
+        info = asyncio.run(_grab())
+    except Exception as e:
+        print(f"info: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if info is None:
+        print(f"info: {mac} unreachable", file=sys.stderr)
+        return 2
+    if args.json:
+        import json
+        print(json.dumps(info, indent=2))
+        return 0
+    di = info.get("devinfo") or {}
+    print(f"hw={di.get('hw_version')} sw=0x{di.get('sw_version', 0):04x} "
+          f"sensors={di.get('sensor1')}/{di.get('sensor2')} services={','.join(di.get('services_named') or [])}")
+    ia = info.get("internal_addrs") or {}
+    def _fmt(v):
+        return f"0x{v:02x}" if isinstance(v, int) else "none"
+    print(f"i2c sensor={_fmt(ia.get('sensor_i2c'))} lcd={_fmt(ia.get('lcd_i2c'))} rtc={_fmt(ia.get('rtc_i2c'))}")
+    print(f"sensor_id=0x{(info.get('sensor_id') or 0):08x} flash_id={info.get('flash_id')}")
+    print(f"i2c_scan={[hex(a) for a in (info.get('i2c_scan') or [])]}")
+    return 0
+
+
+def _memo_rows(rows: list[dict]) -> list[dict]:
+    import datetime
+    out = []
+    for r in rows:
+        ts = datetime.datetime.fromtimestamp(r["timestamp"], tz=datetime.timezone.utc)
+        out.append({"count": r["count"], "timestamp": ts.isoformat(),
+                    "temp_c": r["temp_c"], "humidity_pct": r["humidity_pct"],
+                    "battery_mv": r["battery_mv"]})
+    return out
+
+
+def _run_memo(args, make_client) -> int:
+    import csv
+    import io
+    import json
+
+    if not 1 <= args.count <= 19632:
+        print(f"memo: --count {args.count} out of range 1..19632", file=sys.stderr)
+        return 2
+    mac = args.mac.upper()
+
+    async def _grab():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            return await client.read_memo(args.count)
+        finally:
+            await client.close()
+
+    incomplete = None
+    try:
+        rows = asyncio.run(_grab())
+    except MemoIncomplete as e:
+        rows, incomplete = e.partial, e
+    except Exception as e:
+        print(f"memo: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if rows is None:
+        print(f"memo: {mac} unreachable", file=sys.stderr)
+        return 2
+    out_rows = _memo_rows(rows)
+    if args.json:
+        text = json.dumps(out_rows, indent=2)
+    else:
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(["count", "timestamp", "temp_c", "humidity_pct", "battery_mv"])
+        for r in out_rows:
+            w.writerow([r["count"], r["timestamp"], r["temp_c"], r["humidity_pct"], r["battery_mv"]])
+        text = buf.getvalue()
+    if args.out:
+        Path(args.out).write_text(text if text.endswith("\n") else text + "\n")
+    else:
+        print(text, end="" if text.endswith("\n") else "\n")
+    if incomplete is not None:
+        print(f"warning: memo stream incomplete after {len(rows)} records "
+              "(partial data preserved)", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _run_listen(args, make_client) -> int:
+    import json
+
+    mac = args.mac.upper()
+
+    async def _grab():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return False
+        try:
+            def on_record(rec):
+                if args.jsonl:
+                    print(json.dumps(rec), flush=True)
+                else:
+                    print(f"t={rec['temp_c']} h={rec['humidity_pct']} "
+                          f"vbat={rec['vbat_mv']} cnt={rec['count']}", flush=True)
+
+            failures = await client.listen_measures(args.seconds, on_record)
+            if failures:
+                print(f"warning: {failures} unsupported measure frame(s) ignored",
+                      file=sys.stderr)
+            return True
+        finally:
+            await client.close()
+
+    try:
+        ok = asyncio.run(_grab())
+    except Exception as e:
+        print(f"listen: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if not ok:
+        print(f"listen: {mac} unreachable", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _run_gated_write(args, make_client, payload: bytes, label: str, *, gate: bool = True) -> int:
+    if gate and not args.yes:
+        print(f"{label}: refusing without --yes (no BLE writes issued)", file=sys.stderr)
+        return 2
+    mac = args.mac.upper()
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return False
+        try:
+            await client.write_no_reply(payload)
+            return True
+        finally:
+            await client.close()
+
+    try:
+        ok = asyncio.run(_go())
+    except Exception as e:
+        print(f"{label}: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if not ok:
+        print(f"{label}: {mac} unreachable", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _run_ext_data(args, make_client) -> int:
+    mac = args.mac.upper()
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return "unreachable"
+        try:
+            state = await client.read_state(include_bindkey=False)
+            hw_id = (state.get("device_config") or {}).get("_hw_id")
+            if hw_id not in LYWSD03_HW_IDS:
+                return f"unsupported or unknown HW id {hw_id} for ext-data (LYWSD03 only)"
+            await client.write_no_reply(
+                encode_extdata(args.big, args.small, args.valid_secs, args.flags))
+            return None
+        finally:
+            await client.close()
+
+    try:
+        err = asyncio.run(_go())
+    except Exception as e:
+        print(f"ext-data: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if err:
+        print(f"ext-data: {mac} {err}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _run_sensor_default(args, make_client) -> int:
+    if not args.yes:
+        print("sensor-default: refusing without --yes (no BLE writes issued)", file=sys.stderr)
+        return 2
+    mac = args.mac.upper()
+
+    async def _go():
+        client = await _connect(make_client, mac)
+        if client is None:
+            return None
+        try:
+            reply = await client.request(b"\x26", 0x26, timeout=3.0, retries=1)
+            from .codec import parse_sensor_cfg
+            return parse_sensor_cfg(reply)
+        finally:
+            await client.close()
+
+    try:
+        cfg = asyncio.run(_go())
+    except Exception as e:
+        print(f"sensor-default: {mac} failed: {e}", file=sys.stderr)
+        return 2
+    if cfg is None:
+        print(f"sensor-default: {mac} unreachable", file=sys.stderr)
+        return 2
+    print(f"sensor defaults restored: temp_k={cfg['temp_k']} humi_k={cfg['humi_k']} "
+          f"temp_z_c={cfg['temp_z_c']} humi_z_pct={cfg['humi_z_pct']}")
+    return 0
+
+
 def _run_discover(args, discover_fn) -> int:
     rows = discover_fn(args.timeout)
     rows.sort(key=lambda r: (r.get("rssi") is None, -(r.get("rssi") or -999)))
@@ -264,6 +507,9 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
         s.add_argument("--inventory", default="inventory")
         if name == "apply":
             s.add_argument("--set-time", action="store_true")
+        s.add_argument("--allow-sensor-writes", action="store_true",
+                       help="allow declarative sensor coefficient writes (0x25) "
+                            "after the precondition capture check")
         _add_version_flags(s)
 
     du = sub.add_parser("dump", help="print raw command replies (secrets masked)")
@@ -271,9 +517,57 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     du.add_argument("--inventory", default="inventory")
     _add_version_flags(du)
 
+    io_p = sub.add_parser("info", help="device info (devinfo/addrs/sensor/flash/i2c scan)")
+    io_p.add_argument("--mac", required=True)
+    io_p.add_argument("--json", action="store_true")
+
+    mm = sub.add_parser("memo", help="download flash history records as CSV/JSON")
+    mm.add_argument("--mac", required=True)
+    mm.add_argument("--count", type=int, default=50)
+    mm.add_argument("--out", help="write to file instead of stdout")
+    mm.add_argument("--json", action="store_true")
+
+    mc = sub.add_parser("memo-clear", help="clear flash history (--yes required)")
+    mc.add_argument("--mac", required=True)
+    mc.add_argument("--yes", action="store_true")
+
+    li = sub.add_parser("listen", help="stream live measures for a bounded duration")
+    li.add_argument("--mac", required=True)
+    li.add_argument("--seconds", type=float, default=30.0)
+    li.add_argument("--jsonl", action="store_true")
+
+    ed = sub.add_parser("ext-data", help="set external LCD number (LYWSD03 format)")
+    ed.add_argument("--mac", required=True)
+    ed.add_argument("--big", type=float, required=True)
+    ed.add_argument("--small", type=int, default=0)
+    ed.add_argument("--valid-secs", type=int, default=60)
+    ed.add_argument("--flags", type=int, default=0)
+
+    to = sub.add_parser("trg-out", help="set TRG output pin state")
+    to.add_argument("--mac", required=True)
+    to.add_argument("value", type=int, choices=[0, 1])
+
+    sd = sub.add_parser("sensor-default", help="reset TH sensor coefficients to defaults (--yes required)")
+    sd.add_argument("--mac", required=True)
+    sd.add_argument("--yes", action="store_true")
+
     args = p.parse_args(argv)
     if args.cmd == "discover":
         return _run_discover(args, discover_fn)
+    if args.cmd == "info":
+        return _run_info(args, make_client)
+    if args.cmd == "memo":
+        return _run_memo(args, make_client)
+    if args.cmd == "memo-clear":
+        return _run_gated_write(args, make_client, b"\x36\x12\x34", "memo-clear")
+    if args.cmd == "listen":
+        return _run_listen(args, make_client)
+    if args.cmd == "ext-data":
+        return _run_ext_data(args, make_client)
+    if args.cmd == "trg-out":
+        return _run_gated_write(args, make_client, bytes([0x45, args.value]), "trg-out", gate=False)
+    if args.cmd == "sensor-default":
+        return _run_sensor_default(args, make_client)
     enabled, force_banner = _version_settings(args, tty=stderr_isatty)
     checker = version_checker
     if checker is None and enabled:

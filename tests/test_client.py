@@ -62,6 +62,14 @@ async def test_write_xiaomi_keys_sends_mtu_exchange_first():
 
 
 @pytest.mark.asyncio
+async def test_read_devinfo_best_effort_none_on_timeout():
+    t = FakeTransport({})
+    c = DeviceClient(t)
+    await t.connect()
+    assert await c.read_devinfo(timeout=0.1) is None
+
+
+@pytest.mark.asyncio
 async def test_read_state_keeps_raw_on_parse_error():
     bad = bytearray(CFG55_REPLY)
     bad[8] = 42  # unknown RF code -> parse error
