@@ -195,7 +195,12 @@ def _validate_secrets(secrets: dict, ctx: str):
             raise InventoryError(f"{ctx}: secrets for {mac} must be a mapping")
         _check_keys("secrets", vals, _SECRET_KEYS, ctx)
         if "pin_code" in vals:
-            pin = str(vals["pin_code"])
+            raw_pin = vals["pin_code"]
+            if isinstance(raw_pin, int) and not isinstance(raw_pin, bool):
+                raise InventoryError(
+                    f"{ctx}: pin_code for {mac} must be a quoted 6-digit string "
+                    "(unquoted values load as numbers, losing leading zeros)")
+            pin = str(raw_pin)
             if len(pin) != 6 or not pin.isdigit():
                 raise InventoryError(f"{ctx}: pin_code for {mac} must be exactly 6 digits")
         try:
@@ -223,7 +228,12 @@ def load_secrets_for_mac(inventory_dir: Path, mac: str) -> dict:
     entry = data.get(mac_u) or data.get(mac_u.lower())
     if not isinstance(entry, dict):
         raise InventoryError(f"secrets.yaml: no secrets for {mac_u}")
-    _validate_secrets({mac_u: entry}, "secrets.yaml")
+    # Validate only the Mi keys this loader exists for: a malformed
+    # pin_code must not block Mi writes (full validation happens in
+    # load_inventory for fleet-wide operations).
+    subset = {k: entry[k] for k in ("xiaomi_token", "xiaomi_bindkey") if k in entry}
+    if subset:
+        _validate_secrets({mac_u: subset}, "secrets.yaml")
     return {k: str(v) for k, v in entry.items()}
 
 
@@ -232,6 +242,8 @@ def store_pin_code(inventory_dir: Path, mac: str, pin: str) -> Path:
     import os as _os
 
     mac_u = mac.upper()
+    if not MAC_RE.match(mac_u):
+        raise InventoryError(f"invalid MAC address: {mac!r}")
     inventory_dir = Path(inventory_dir)
     inventory_dir.mkdir(parents=True, exist_ok=True)
     path = inventory_dir / "secrets.yaml"
@@ -245,11 +257,22 @@ def store_pin_code(inventory_dir: Path, mac: str, pin: str) -> Path:
     if not isinstance(entry, dict):
         raise InventoryError(f"{path}: entry for {mac_u} must be a mapping")
     entry["pin_code"] = pin
+    existing.pop(mac_u.lower(), None)  # dedup lowercase alias
     existing[mac_u] = entry
     tmp = path.with_suffix(".tmp")
     fd = _os.open(tmp, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
-    with _os.fdopen(fd, "w") as fh:
-        fh.write(yaml.safe_dump(existing, sort_keys=False))
+    try:
+        _os.fchmod(fd, 0o600)  # pre-existing tmp may carry looser mode
+        with _os.fdopen(fd, "w") as fh:
+            fh.write(yaml.safe_dump(existing, sort_keys=False))
+            fh.flush()
+            _os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            _os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     _os.replace(tmp, path)
     return path
 

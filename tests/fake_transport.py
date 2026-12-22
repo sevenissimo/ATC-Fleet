@@ -51,6 +51,9 @@ class FakeTransport:
             self._drop_fired = True
             self._connected = False
 
+    def prime_any(self) -> None:
+        pass
+
     async def read_any(self, cmd_ids, timeout: float = 3.0) -> bytes:
         if not self._connected or not self.frames:
             raise ReplyTimeout("no frames queued")

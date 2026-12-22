@@ -545,13 +545,10 @@ def parse_memo_reply(data: bytes) -> dict | None:
 
 
 def _mac_bytes(mac: str) -> bytes:
-    parts = mac.upper().split(":")
-    if len(parts) != 6:
+    import re
+    if not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", mac.upper()):
         raise CodecError(f"bad MAC {mac!r}")
-    try:
-        return bytes(int(p, 16) for p in parts)
-    except ValueError as e:
-        raise CodecError(f"bad MAC {mac!r}") from e
+    return bytes(int(p, 16) for p in mac.upper().split(":"))
 
 
 def parse_mac_reply(data: bytes) -> dict:

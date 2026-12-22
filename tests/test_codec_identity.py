@@ -28,6 +28,8 @@ def test_mac_clean_and_validation():
     with pytest.raises(CodecError):
         encode_mac_set("AA:BB:CC")
     with pytest.raises(CodecError):
+        encode_mac_set("A:BB:CC:DD:EE:FF")  # single-digit group rejected
+    with pytest.raises(CodecError):
         encode_mac_set(MAC, "zz")
     with pytest.raises(CodecError):
         parse_mac_reply(b"\x10\x08\x01")

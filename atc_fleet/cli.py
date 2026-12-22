@@ -183,6 +183,7 @@ def _run_capture(args, make_client, *, latest_fw: int | None = None,
             # holding bindkeys exists with the umask default (0644).
             import os
             fd = os.open(secrets_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(yaml.safe_dump(existing, sort_keys=False))
     except Exception as e:
@@ -473,6 +474,12 @@ def _run_mac(args, make_client, discover_fn) -> int:
     mac = args.mac.upper()
     is_set = getattr(args, "mac_set", None) is not None
     is_clean = bool(getattr(args, "clean", False))
+    if getattr(args, "rand", None) and not is_set:
+        print("mac: --rand requires --set", file=sys.stderr)
+        return 2
+    if args.yes and not (is_set or is_clean):
+        print("mac: --yes requires --set or --clean", file=sys.stderr)
+        return 2
     if is_set or is_clean:
         try:
             target = _normalize_mac_arg(args.mac_set) if is_set else None
@@ -498,12 +505,12 @@ def _run_mac(args, make_client, discover_fn) -> int:
         finally:
             await client.close()
 
-    snapshot: set[str] = set()
+    snapshot: set[str] | None = set()
     if payload is not None and is_clean and not args.no_scan:
         try:
             snapshot = {r["mac"].upper() for r in discover_fn(10)}
         except Exception:
-            snapshot = set()
+            snapshot = None  # unknown baseline: report candidates without claiming "new"
     try:
         result = asyncio.run(_go())
     except Exception as e:
@@ -527,11 +534,15 @@ def _run_mac(args, make_client, discover_fn) -> int:
                     print(f"warning: new MAC {target} not seen in post-write scan",
                           file=sys.stderr)
             else:
-                new_macs = sorted(found - snapshot)
-                if new_macs:
-                    print(f"new MAC(s) after clean: {', '.join(new_macs)}")
+                if snapshot is None:
+                    print(f"warning: pre-clean snapshot unavailable; visible MACs: "
+                          f"{', '.join(sorted(found))}", file=sys.stderr)
                 else:
-                    print("warning: no new MAC seen in post-write scan", file=sys.stderr)
+                    new_macs = sorted(found - snapshot)
+                    if new_macs:
+                        print(f"new MAC(s) after clean: {', '.join(new_macs)}")
+                    else:
+                        print("warning: no new MAC seen in post-write scan", file=sys.stderr)
         except Exception as e:
             print(f"warning: post-write scan failed: {e}", file=sys.stderr)
     return 0
@@ -604,8 +615,13 @@ def _run_mi_keys(args, make_client, inventory_dir: Path) -> int:
     try:
         blocks = asyncio.run(_go())
     except MiKeysIncomplete as e:
-        print(f"mi-keys: {mac} readback incomplete; unknown outcome — re-check manually",
-              file=sys.stderr)
+        if action == "show":
+            _print_mi_show(e.partial)
+            print(f"mi-keys: {mac} readback incomplete (partial report above)",
+                  file=sys.stderr)
+        else:
+            print(f"mi-keys: {mac} readback incomplete; unknown outcome — re-check manually",
+                  file=sys.stderr)
         return 2
     except Exception as e:
         print(f"mi-keys: {mac} failed: {e}", file=sys.stderr)
@@ -613,10 +629,12 @@ def _run_mi_keys(args, make_client, inventory_dir: Path) -> int:
     if blocks is None:
         print(f"mi-keys: {mac} unreachable", file=sys.stderr)
         return 2
-    if action == "write" and 0x12 not in blocks:
-        print("mi-keys: write not confirmed on readback — unknown outcome — re-check manually",
-              file=sys.stderr)
-        return 2
+    if action == "write":
+        expected = bytes.fromhex(token_hex) + bytes.fromhex(bind_hex)
+        if blocks.get(0x12) != expected:  # silent compare, never printed
+            print("mi-keys: write not confirmed on readback — unknown outcome — re-check manually",
+                  file=sys.stderr)
+            return 2
     if action == "erase" and 0x12 in blocks:
         print("mi-keys: token+bindkey still present after erase — unknown outcome — re-check manually",
               file=sys.stderr)
@@ -697,7 +715,12 @@ def _run_lr_reset(args, make_client) -> int:
 
 def _run_pin(args, inventory_dir: Path, pin_input_fn) -> int:
     """Simulated-only PIN flow: double entry, mandatory secrets save, never connects."""
+    from .inventory import MAC_RE
+
     mac = args.mac.upper()
+    if not MAC_RE.match(mac):
+        print(f"pin: invalid MAC address: {args.mac!r}", file=sys.stderr)
+        return 2
     try:
         first = pin_input_fn("New PIN: ")
         second = pin_input_fn("Confirm PIN: ")
@@ -825,9 +848,10 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
 
     mp = sub.add_parser("mac", help="get/set/clean device MAC (--yes required for writes)")
     mp.add_argument("--mac", required=True)
-    mp.add_argument("--set", dest="mac_set", help="new MAC AA:BB:CC:DD:EE:FF")
+    _mac_group = mp.add_mutually_exclusive_group()
+    _mac_group.add_argument("--set", dest="mac_set", help="new MAC AA:BB:CC:DD:EE:FF")
+    _mac_group.add_argument("--clean", action="store_true")
     mp.add_argument("--rand", help="2-byte rand MAC hex (with --set)")
-    mp.add_argument("--clean", action="store_true")
     mp.add_argument("--yes", action="store_true")
     mp.add_argument("--no-scan", action="store_true")
 

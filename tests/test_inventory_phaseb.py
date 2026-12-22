@@ -51,6 +51,24 @@ def test_sensor_and_other_sections_validation(tmp_path):
     assert inv[MAC].sections["clock"]["delta"] == -120
 
 
+def test_unquoted_int_pin_code_rejected_but_mi_load_survives(tmp_path):
+    # Hand-edited YAML: pin_code: 012345 loads as an int (octal!) — the
+    # full inventory must reject it with a clear message, while the
+    # per-MAC Mi loader must not be poisoned by it.
+    from atc_fleet.inventory import load_secrets_for_mac
+
+    write_inv(tmp_path, {}, {"device": {"mac": MAC}})
+    (tmp_path / "secrets.yaml").write_text(
+        f"{MAC}:\n  bthome_bindkey: '{KEY}'\n"
+        "  xiaomi_token: '00112233445566778899aabb'\n"
+        "  xiaomi_bindkey: 'ffeeddccbbaa99887766554433221100'\n"
+        "  pin_code: 012345\n")
+    with pytest.raises(InventoryError, match="pin_code"):
+        load_inventory(tmp_path)
+    secrets = load_secrets_for_mac(tmp_path, MAC)
+    assert secrets["xiaomi_token"] == "00112233445566778899aabb"
+
+
 def test_phaseb_range_validation(tmp_path):
     for extra in ({"trg": {"temp_hysteresis_c": 99999.0}},
                   {"trg": {"reed_report_s": 70000}},

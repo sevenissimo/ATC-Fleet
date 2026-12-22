@@ -41,6 +41,21 @@ def test_pin_match_saves_and_never_connects(tmp_path, capsys):
         assert stat.S_IMODE((inv / "secrets.yaml").stat().st_mode) == 0o600
 
 
+def test_pin_invalid_mac_rejected_before_prompt(tmp_path, capsys):
+    inv = tmp_path / "inv"
+    prompts = []
+
+    def inp(prompt=""):
+        prompts.append(prompt)
+        return "123456"
+
+    rc = main(["pin", "--mac", "not-a-mac", "--inventory", str(inv)],
+              make_client=CountingFactory(), version_checker=None, pin_input_fn=inp)
+    assert rc == 2
+    assert prompts == []  # validated before prompting
+    assert not (inv / "secrets.yaml").exists()
+
+
 def test_pin_mismatch_saves_nothing(tmp_path, capsys):
     inv = tmp_path / "inv"
     factory = CountingFactory()
@@ -59,6 +74,37 @@ def test_pin_invalid_format_exit2(tmp_path):
               pin_input_fn=seq_input(["12345", "12345"]))
     assert rc == 2
     assert not (inv / "secrets.yaml").exists()
+
+
+def test_store_pin_code_forces_0600_despite_stale_tmp(tmp_path):
+    import os
+    import stat
+
+    from atc_fleet.inventory import store_pin_code
+
+    inv = tmp_path / "inv"
+    inv.mkdir()
+    stale_tmp = inv / "secrets.tmp"
+    stale_tmp.write_text("stale")
+    os.chmod(stale_tmp, 0o644)
+    store_pin_code(inv, MAC, "123456")
+    assert stat.S_IMODE((inv / "secrets.yaml").stat().st_mode) == 0o600
+
+
+def test_store_pin_code_dedups_lowercase_key(tmp_path):
+    import yaml as _yaml
+
+    from atc_fleet.inventory import store_pin_code
+
+    inv = tmp_path / "inv"
+    inv.mkdir()
+    (inv / "secrets.yaml").write_text(_yaml.safe_dump(
+        {MAC.lower(): {"bthome_bindkey": "00112233445566778899aabbccddeeff"}}))
+    store_pin_code(inv, MAC, "654321")
+    data = _yaml.safe_load((inv / "secrets.yaml").read_text())
+    assert list(data.keys()) == [MAC]
+    assert data[MAC]["pin_code"] == "654321"
+    assert data[MAC]["bthome_bindkey"] == "00112233445566778899aabbccddeeff"
 
 
 def test_pin_save_merges_existing_secrets(tmp_path):

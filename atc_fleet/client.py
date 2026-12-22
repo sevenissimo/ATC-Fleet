@@ -48,6 +48,7 @@ class Transport(Protocol):
     async def write(self, data: bytes, with_response: bool = False) -> None: ...
     async def read_reply(self, cmd_id: int, timeout: float = 3.0) -> bytes: ...
     async def read_any(self, cmd_ids, timeout: float = 3.0) -> bytes: ...
+    def prime_any(self) -> None: ...
 
 
 class BleakTransport:
@@ -65,12 +66,21 @@ class BleakTransport:
     def _queue(self, cmd_id: int) -> asyncio.Queue:
         return self._queues.setdefault(cmd_id, asyncio.Queue())
 
+    def prime_any(self) -> None:
+        """Create the unified queue before sending a burst request (lazily
+        created queues would miss frames arriving before read_any)."""
+        if self._any_queue is None:
+            self._any_queue = asyncio.Queue(maxsize=4096)
+
     def _on_notify(self, _char, data) -> None:
         b = bytes(data)
         if b:
             self._queue(b[0]).put_nowait(b)
             if self._any_queue is not None:
-                self._any_queue.put_nowait(b)
+                try:
+                    self._any_queue.put_nowait(b)
+                except asyncio.QueueFull:
+                    pass  # staged readers drain promptly; drop overflow
 
     async def find(self, timeout: float | None = None) -> bool:
         from bleak import BleakScanner
@@ -93,7 +103,7 @@ class BleakTransport:
         from bleak import BleakClient
 
         self._queues.clear()  # drop stale replies from any previous session
-        self._any_queue = asyncio.Queue()
+        self._any_queue = None  # created lazily by prime_any()/read_any()
         if self._device is None:
             if not await self.find():
                 raise DeviceUnreachable(f"{self.mac} not heard during scan")
@@ -295,14 +305,27 @@ class DeviceClient:
         reply = await self.request(b"\x10", 0x10)
         return parse_mac_reply(reply)
 
-    async def read_mi_keys_all(self, timeout: float = 10.0, idle: float = 3.0) -> dict[int, bytes]:
-        """Staged Mi-key readback: one [0x15] request, never retried."""
+    async def read_mi_keys_all(self, timeout: float = 30.0, idle: float = 3.0) -> dict[int, bytes]:
+        """Staged Mi-key readback: one [0x15] request, never retried.
+
+        Overall deadline `timeout`; per-frame wait is min(idle, remaining)
+        so a trickling device cannot hang the CLI indefinitely.
+        """
+        import time as _time
+
+        prime = getattr(self.transport, "prime_any", None)
+        if prime is not None:
+            prime()
         await self.transport.write(b"\x15")
         acc = MiBlockAccumulator()
+        deadline = _time.monotonic() + timeout
         try:
             while not acc.complete:
-                frame = await self.transport.read_any((0x10, 0x11, 0x12, 0x13, 0x14),
-                                                      timeout)
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise ReplyTimeout("overall deadline exceeded")
+                frame = await self.transport.read_any(
+                    (0x10, 0x11, 0x12, 0x13, 0x14), min(idle, remaining))
                 if acc.feed(frame):
                     break
         except (ReplyTimeout, CodecError) as e:

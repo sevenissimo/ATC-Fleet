@@ -26,7 +26,8 @@ def mi_frames():
     return [
         chunk(0x10, 8, bytes.fromhex("ffeeddccbbaa") + bytes([0x11, 0x22])),
         chunk(0x11, 20, b"\x00blt.3.129v123456g00"[:18]), chunk(0x11, 2, b"g0"[:2]),
-        chunk(0x12, 28, b"T" * 18), chunk(0x12, 10, b"U" * 10),
+        chunk(0x12, 28, (bytes.fromhex(TOKEN) + bytes.fromhex(BIND))[:18]),
+        chunk(0x12, 10, (bytes.fromhex(TOKEN) + bytes.fromhex(BIND))[18:]),
         chunk(0x13, 4, b"CFG!"),
         bytes([0x14, 0x00]),
     ]
@@ -103,6 +104,51 @@ def test_mi_keys_write_yes_single_write_and_verified(tmp_path, capsys):
     payload = bytes([0x12]) + bytes.fromhex(TOKEN) + bytes.fromhex(BIND)
     assert t.writes.count(payload) == 1
     assert TOKEN not in captured.out and BIND not in captured.out
+
+
+def test_mi_keys_write_unconfirmed_when_stale_block_differs(tmp_path, capsys):
+    inv = tmp_path / "inv"
+    inv.mkdir()
+    (inv / "secrets.yaml").write_text(yaml.safe_dump(
+        {MAC: {"xiaomi_token": TOKEN, "xiaomi_bindkey": BIND}}))
+    # readback frames carry a DIFFERENT token block (stale) -> must not claim success
+    frames = [
+        chunk(0x10, 8, bytes.fromhex("ffeeddccbbaa") + bytes([0x11, 0x22])),
+        chunk(0x12, 28, b"T" * 18), chunk(0x12, 10, b"U" * 10),
+        bytes([0x14, 0x00]),
+    ]
+    t = FakeTransport(frames=frames)
+    rc = main(["mi-keys", "--mac", MAC, "--write", "--yes", "--inventory", str(inv)],
+              make_client=factory(t), version_checker=None)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "unknown outcome" in captured.err
+
+
+def test_mi_keys_show_empty_set_exit0(tmp_path, capsys):
+    t = FakeTransport(frames=[bytes([0x14, 0x00])])
+    rc = main(["mi-keys", "--mac", MAC, "--show"], make_client=factory(t), version_checker=None)
+    out = capsys.readouterr().out
+    assert rc == 0 and "token+bindkey=absent" in out
+
+
+def test_mi_keys_show_truncated_prints_partial_exit2(tmp_path, capsys):
+    t = FakeTransport(frames=mi_frames()[:3])  # stops mid token block
+    rc = main(["mi-keys", "--mac", MAC, "--show"], make_client=factory(t), version_checker=None)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "devname" in captured.out  # partial report preserved
+
+
+def test_mac_set_and_clean_conflict_exit2(tmp_path):
+    import pytest as _pytest
+
+    t = FakeTransport({})
+    with _pytest.raises(SystemExit) as ei:
+        main(["mac", "--mac", MAC, "--set", NEW_MAC, "--clean", "--yes"],
+             make_client=factory(t), version_checker=None)
+    assert ei.value.code == 2
+    assert t.writes == []
 
 
 def test_mi_keys_erase_single_write(tmp_path, capsys):
