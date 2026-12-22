@@ -544,6 +544,99 @@ def parse_memo_reply(data: bytes) -> dict | None:
             "humidity_pct": humi / 100.0, "battery_mv": vbat}
 
 
+def _mac_bytes(mac: str) -> bytes:
+    parts = mac.upper().split(":")
+    if len(parts) != 6:
+        raise CodecError(f"bad MAC {mac!r}")
+    try:
+        return bytes(int(p, 16) for p in parts)
+    except ValueError as e:
+        raise CodecError(f"bad MAC {mac!r}") from e
+
+
+def parse_mac_reply(data: bytes) -> dict:
+    if len(data) < 10 or data[0] != 0x10 or data[1] != 8:
+        raise CodecError("bad 0x10 MAC reply")
+    mac = ":".join(f"{b:02X}" for b in reversed(data[2:8]))
+    return {"mac": mac, "rand": data[8:10].hex()}
+
+
+def encode_mac_set(mac: str, rand: str | None = None) -> bytes:
+    raw = _mac_bytes(mac)
+    if rand is None:
+        return bytes([0x10, 6]) + raw[::-1]
+    try:
+        rand_bytes = bytes.fromhex(rand)
+    except ValueError as e:
+        raise CodecError(f"bad rand MAC hex {rand!r}") from e
+    if len(rand_bytes) != 2:
+        raise CodecError("rand MAC must be 2 bytes (4 hex chars)")
+    return bytes([0x10, 8]) + raw[::-1] + rand_bytes
+
+
+def encode_mac_clean() -> bytes:
+    return b"\x10\x00"
+
+
+def encode_pin(value: int) -> bytes:
+    import struct
+    if not 0 <= int(value) <= 999999:
+        raise CodecError("PIN out of range 0..999999")
+    return bytes([0x70]) + struct.pack("<I", int(value))
+
+
+def validate_pin_str(s: str) -> int:
+    if len(s) != 6 or not s.isdigit():
+        raise CodecError("PIN must be exactly 6 decimal digits")
+    return int(s)
+
+
+class MiBlockAccumulator:
+    """Staged Mi-key readback accumulator (spike-pinned framing).
+
+    Frames: [block_cmd][total_or_remaining][data...]. The first frame of
+    a block carries the total block length in byte1; subsequent chunks
+    append until accumulated == total. Completion is the end marker
+    [0x14][0x00]. Repeated block ids (deleted-keys marks) accumulate
+    into `all_blocks`; `blocks` keeps the last complete block per id.
+    """
+
+    def __init__(self):
+        self.blocks: dict[int, bytes] = {}
+        self.all_blocks: dict[int, list[bytes]] = {}
+        self._cur_cmd: int | None = None
+        self._cur_total = 0
+        self._cur_data = bytearray()
+        self.complete = False
+
+    def feed(self, data: bytes) -> bool:
+        if not data:
+            raise CodecError("empty staged Mi frame")
+        cmd = data[0]
+        if cmd == 0x14 and len(data) == 2 and data[1] == 0:
+            self.complete = True
+            return True
+        if cmd not in (0x10, 0x11, 0x12, 0x13, 0x14):
+            raise CodecError(f"unexpected staged Mi frame cmd 0x{cmd:02x}")
+        if len(data) < 2:
+            raise CodecError("short staged Mi frame")
+        if self._cur_cmd is None or cmd != self._cur_cmd:
+            # first chunk of a new block: byte1 is the total length
+            self._cur_cmd = cmd
+            self._cur_total = data[1]
+            self._cur_data = bytearray(data[2:])
+        else:
+            self._cur_data.extend(data[2:])
+        if len(self._cur_data) >= self._cur_total:
+            block = bytes(self._cur_data[: self._cur_total])
+            self.blocks[cmd] = block
+            self.all_blocks.setdefault(cmd, []).append(block)
+            self._cur_cmd = None
+            self._cur_data = bytearray()
+            self._cur_total = 0
+        return self.complete
+
+
 def parse_i2c_scan(data: bytes) -> list[int]:
     # Firmware walks even (left-shifted) addresses; normalize like 0x02.
     if not data or data[0] != 0x03:

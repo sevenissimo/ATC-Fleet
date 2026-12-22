@@ -28,8 +28,8 @@ def _build() -> dict[str, CmdSpec]:
     from .codec import (
         parse_bthome_bindkey, parse_cfg55, parse_comfort, parse_devinfo,
         parse_flash_id, parse_i2c_scan, parse_internal_addrs, parse_name,
-        parse_clock_delta, parse_extdata, parse_measure, parse_memo_reply,
-        parse_sensor_cfg, parse_sensor_id, parse_trg, parse_trsc,
+        parse_clock_delta, parse_extdata, parse_mac_reply, parse_measure,
+        parse_memo_reply, parse_sensor_cfg, parse_sensor_id, parse_trg, parse_trsc,
     )
 
     return _registry([
@@ -53,6 +53,14 @@ def _build() -> dict[str, CmdSpec]:
         CmdSpec(0x22, "extdata", "extdata", parse_extdata),
         CmdSpec(0x33, "measures", "listen", parse_measure),
         CmdSpec(0x35, "memo", "memo", parse_memo_reply),
+        CmdSpec(0x10, "mac", "mac", parse_mac_reply),
+        CmdSpec(0x15, "mi_keys_all", "mi_keys", None),
+        CmdSpec(0x16, "mi_restore", "mi_restore", None),
+        CmdSpec(0x17, "mi_erase", "mi_erase", None),
+        CmdSpec(0x56, "defaults", "defaults", None),
+        CmdSpec(0x72, "reboot", "reboot", None),
+        CmdSpec(0xDD, "lr_reset", "lr_reset", None),
+        CmdSpec(0x70, "pin", "pin", None),
     ])
 
 
