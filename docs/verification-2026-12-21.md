@@ -77,6 +77,15 @@ anywhere in this tool or in verification.
   LIR2032 range; per the operating rule they are not used as a health
   criterion (one cell at ~2.7 V is near discharge and flagged for the
   owner's attention only).
+
+## Phase A smoke (firmware freshness banner)
+
+- On the fw 5.1 sensor: `check --version-check` printed
+  `warning: firmware 5.1 < latest 5.9 …` on stderr, exit 0, device
+  converged. A plain piped `check` printed no banner (stderr empty),
+  same exit code.
+- The 24 h cache file was created outside the repository with the
+  latest release version fetched from upstream `firmware.json`.
 - [ ] Bindkeys are extracted from the devices on first capture (source of
       truth; an all-zero readback counts as "unset" and is rejected, never
       written). The owner cross-checks extracted values locally against

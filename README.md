@@ -65,6 +65,14 @@ atc-fleet dump --mac AA:BB:CC:DD:EE:FF   # raw replies, secrets masked
 Undeclared fields are never touched: desired state overlays a fresh live
 read, and unmodeled bytes are preserved.
 
+## Firmware freshness banner
+
+Interactive `check`/`apply`/`capture`/`dump` runs may fetch upstream
+`firmware.json` from GitHub (cached 24 h in `~/.cache/atc-fleet/`) and warn
+on stderr when a device runs older firmware than the latest release.
+Opt out with `--no-version-check` or `ATC_FLEET_NO_VERSION_CHECK=1`;
+force the banner with `--version-check`. Fetch failures are silent.
+
 ## Encrypted beacons
 
 The fleet target is BTHome v2 with encrypted beacons (`adv_crypto: true`).
