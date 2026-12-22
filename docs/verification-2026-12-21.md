@@ -122,6 +122,20 @@ anywhere in this tool or in verification.
   fleet apply, so the operation would be a no-op write; its
   reversibility paths (re-apply, `0xDD 0x01`, defaults, manual phone
   app per upstream README) are documented in the Phase C design.
+## Phase D hardware verification (OTA)
+
+- Trial sensor: the one fleet unit still on firmware 5.1 (identified
+  only in-session, never in tracked docs). `update --check` reported
+  hardware id in the LYWSD03MMC class and installed V5.1, exit 0.
+- `update --yes` flashed the latest pvvx BLE release (V5.9): full
+  transfer, device rebooted, post-flash version verification passed,
+  exit 0. The new firmware came up at factory defaults (profile
+  drift, bindkey replaced) — expected across a large firmware jump.
+- A plain `apply` then reconverged the sensor using the salvaged
+  bindkey from the local `secrets.yaml`: `applied`, bindkey match,
+  follow-up `check` converged, exit 0.
+- Fleet-wide `update --check`: all five sensors report V5.9, exit 0.
+
 - [ ] Bindkeys are extracted from the devices on first capture (source of
       truth; an all-zero readback counts as "unset" and is rejected, never
       written). The owner cross-checks extracted values locally against

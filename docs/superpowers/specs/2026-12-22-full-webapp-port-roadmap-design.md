@@ -84,7 +84,9 @@ Not yet implemented, grouped:
   `0xDD` long-range reset. Each destructive op requires `--yes`-style
   explicit opt-in per device and is never part of declarative `apply`
   unless the inventory section explicitly enables it.
-- **Phase D — OTA as a batch wrapper over upstream `ble_ota.py`**:
+- **Phase D — OTA as a batch wrapper over upstream `ble_ota.py`** (done
+  2026-12-22; scope narrowed by owner decision to official pvvx BLE
+  firmware for LYWSD03MMC-class devices only — see the Phase D spec):
   verified 2026-12-22 — upstream `utils/ble_ota.py` is actively
   maintained (last commits 2026-10-28 / 2026-11-21, webapp updated
   2026-11-23) and covers the standard Telink BLE OTA path: release

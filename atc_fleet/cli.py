@@ -20,6 +20,7 @@ from .config import ConfigError, FleetConfig, default_inventory_dir, load_config
 from .engine import LYWSD03_HW_IDS
 from .diff import render_diff
 from .engine import apply_device, check_device, firmware_warning
+from .update import UsageError, fetch_release, resolve_targets, run_update
 from .version_check import VersionChecker, default_cache_path
 from .inventory import (
     InventoryError, emit_common_yaml, emit_device_yaml, load_inventory,
@@ -130,6 +131,38 @@ def _run_check_apply(args, make_client, *, apply: bool, latest_fw: int | None = 
         report = asyncio.run(coro)
         _print_report(report, force_banner=force_banner, stderr_isatty=stderr_isatty)
         code = max(code, EXIT_FOR_STATUS.get(report.status, 2))
+    return code
+
+
+def _run_update(args, inventory_dir: Path, make_client, *, ota_update_fn=None,
+                fetch_release_fn=None) -> int:
+    inv = _load_or_none(Path(inventory_dir))
+    if inv is None:
+        return 2
+    try:
+        targets = resolve_targets(inv, args.mac)
+    except UsageError as e:
+        print(f"update: {e}", file=sys.stderr)
+        return 2
+    if not args.check and not args.yes:
+        print("update: flashing requires --yes (or use --check for a read-only report)",
+              file=sys.stderr)
+        return 2
+    release = None
+    if not args.check:
+        try:
+            info = (fetch_release_fn or fetch_release)()
+        except Exception as e:
+            print(f"update: cannot fetch latest firmware info: {e}", file=sys.stderr)
+            return 2
+        release = (info.version, info.files)
+        print(f"latest pvvx release: V{info.version >> 4}.{info.version & 15}")
+    update_fn = ota_update_fn
+    if update_fn is None:
+        from ._vendor.ble_ota import update as update_fn
+    code, _results = asyncio.run(run_update(
+        targets=targets, inventory=inv, release=release, check=args.check,
+        force=args.force, update_fn=update_fn, make_client=make_client))
     return code
 
 
@@ -771,7 +804,7 @@ def _add_version_flags(parser) -> None:
 def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
          discover_fn: Callable[[float], list[dict]] | None = None,
          version_checker=None, stderr_isatty: bool | None = None,
-         pin_input_fn=None) -> int:
+         pin_input_fn=None, ota_update_fn=None, fetch_release_fn=None) -> int:
     make_client = make_client or _default_make_client
     if discover_fn is None:
         discover_fn = lambda timeout: asyncio.run(_discover(timeout))
@@ -879,6 +912,13 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     pn.add_argument("--mac", required=True)
     pn.add_argument("--inventory", default=None)
 
+    up = sub.add_parser("update", help="flash latest pvvx BLE firmware (LYWSD03MMC class; --yes required to flash)")
+    up.add_argument("mac", nargs="*")
+    up.add_argument("--check", action="store_true", help="only report installed firmware version")
+    up.add_argument("--force", action="store_true", help="reflash even if already up to date")
+    up.add_argument("--yes", action="store_true", help="actually flash (required unless --check)")
+    up.add_argument("--inventory", default=None)
+
     args = p.parse_args(argv)
     if args.cmd == "discover":
         return _run_discover(args, discover_fn)
@@ -921,6 +961,15 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
             return 2
         inv_dir = Path(args.inventory or fleet_config.inventory or default_inventory_dir())
         return _run_pin(args, inv_dir, pin_input_fn or getpass.getpass)
+    if args.cmd == "update":
+        try:
+            fleet_config = load_config()
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return 2
+        inv_dir = Path(args.inventory or fleet_config.inventory or default_inventory_dir())
+        return _run_update(args, inv_dir, make_client,
+                           ota_update_fn=ota_update_fn, fetch_release_fn=fetch_release_fn)
     try:
         fleet_config = load_config()
     except ConfigError as e:

@@ -89,6 +89,8 @@ atc-fleet check                          # read-only diff vs inventory (exit 1 =
 atc-fleet apply [MAC ...]                # write only drift, re-read, verify
 atc-fleet apply --set-time               # also send host UTC time (0x23)
 atc-fleet dump --mac AA:BB:CC:DD:EE:FF   # raw replies, secrets masked
+atc-fleet update --check                 # report installed firmware per sensor (read-only)
+atc-fleet update AA:BB:CC:DD:EE:FF --yes # flash latest pvvx BLE firmware to one sensor
 ```
 
 `check`/`apply` accept zero or more MACs (default: whole inventory).
@@ -102,6 +104,29 @@ Interactive `check`/`apply`/`capture`/`dump` runs may fetch upstream
 on stderr when a device runs older firmware than the latest release.
 Opt out with `--no-version-check` or `ATC_FLEET_NO_VERSION_CHECK=1`;
 force the banner with `--version-check`. Fetch failures are silent.
+
+## Firmware updates
+
+`atc-fleet update` flashes the latest official pvvx **BLE** firmware,
+selected automatically by hardware id and restricted to the
+LYWSD03MMC class this tool configures. It is a thin fleet wrapper over
+a vendored, pinned snapshot of upstream `utils/ble_ota.py` (MIT;
+provenance in `atc_fleet/_vendor/ble_ota.py`, snapshot commit
+`d1ec3a1`). `--check` is read-only; flashing requires `--yes`;
+`--force` reflashes even when already current. After flashing, the
+tool verifies the reported firmware version and prints (but never
+applies) the declarative profile state. Exit codes: 0 ok,
+1 any device failed/unsupported/unverified, 2 usage/precondition
+error (nothing is touched).
+
+Expect a large firmware jump to reset the device to factory defaults
+— profile and bindkey included. The salvaged bindkey in your local
+`secrets.yaml` restores convergence with a plain `atc-fleet apply`
+afterwards.
+
+Deliberately **not** handled here: custom/local firmware images,
+stock Xiaomi activation, and ExtOTA/Zigbee images. For those, use
+upstream `ble_ota.py` or the pvvx web flasher directly.
 
 ## Encrypted beacons
 

@@ -37,7 +37,7 @@ def firmware_warning(ver: int | None, latest: int | None) -> str | None:
     if ver is None or latest is None or ver >= latest:
         return None
     return (f"firmware {ver >> 4}.{ver & 15} < latest {latest >> 4}.{latest & 15} "
-            "— consider updating (see 'atc-fleet update', Phase D)")
+            "— consider updating (see 'atc-fleet update')")
 
 
 def _public(cfg: dict) -> dict:
