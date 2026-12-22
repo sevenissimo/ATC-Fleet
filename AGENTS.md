@@ -1,5 +1,14 @@
 # AGENTS.md — working conventions for this repository
 
+## Documentation audiences
+
+- `README.md` is for end users managing a sensor fleet (not
+  necessarily developers): keep it task-oriented and safe to follow
+  without reading code.
+- Development setup/internals go in `CONTRIBUTING.md`; agent/owner
+  conventions, fleet facts, and protocol traps belong here in
+  `AGENTS.md`, not in the README.
+
 ## Language
 
 - Everything committed to this public repository (code comments, README,
