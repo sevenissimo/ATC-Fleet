@@ -86,6 +86,14 @@ before/after `bt5phy/longrange` state. Not `--yes`-gated beyond being
 an explicit operation (its effect is also expressible via `apply`, but
 this is the one-shot recovery path for a coded-PHY-stuck sensor).
 
+Recovery (why this persisted write is acceptable, owner-confirmed):
+the change is fully reversible — re-apply a config with
+`bt5phy/longrange: true` via `apply`, send `[0xDD,0x01]` (firmware sets
+both bits), send factory defaults (`0x56`), or manually write the same
+frames to characteristic `0x1F1F` from a phone app such as nRFConnect
+per the upstream README instructions. No lockout state is reachable
+through this command alone (contrast `0x70` PIN, simulated only).
+
 ### `pin` — SIMULATED ONLY (`0x70`)
 
 - Codec `encode_pin(value: int) -> bytes` = `[0x70][u32 LE]`, tested.
