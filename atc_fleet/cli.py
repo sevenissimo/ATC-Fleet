@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 from typing import Callable
@@ -12,7 +13,8 @@ import yaml
 
 from .client import BleakTransport, DeviceClient
 from .diff import render_diff
-from .engine import apply_device, check_device
+from .engine import apply_device, check_device, firmware_warning
+from .version_check import VersionChecker, default_cache_path
 from .inventory import (
     InventoryError, emit_common_yaml, emit_device_yaml, load_inventory,
 )
@@ -37,7 +39,7 @@ async def _discover(timeout: float) -> list[dict]:
     return rows
 
 
-def _print_report(report) -> None:
+def _print_report(report, *, force_banner: bool = False, stderr_isatty: bool = False) -> None:
     print(f"{report.mac} {report.status}")
     for w in report.warnings:
         print(f"  warning: {w}")
@@ -46,6 +48,32 @@ def _print_report(report) -> None:
             print(f"  {line}")
     if report.error:
         print(f"  error: {report.error}")
+    _print_banner(report.fw_warning, force=force_banner, tty=stderr_isatty)
+
+
+def _print_banner(text: str | None, *, force: bool, tty: bool) -> None:
+    if text and (force or tty):
+        print(f"  warning: {text}", file=sys.stderr)
+
+
+def _version_settings(args) -> tuple[bool, bool]:
+    """(enabled, force_print): --no-version-check > env opt-out > --version-check."""
+    if getattr(args, "no_version_check", False):
+        return False, False
+    if os.environ.get("ATC_FLEET_NO_VERSION_CHECK") == "1":
+        return False, False
+    if getattr(args, "version_check", False):
+        return True, True
+    return True, False
+
+
+def _fetch_latest(checker, enabled: bool) -> int | None:
+    if not enabled or checker is None:
+        return None
+    try:
+        return checker.latest()
+    except Exception:
+        return None
 
 
 def _load_or_none(directory: Path):
@@ -56,7 +84,8 @@ def _load_or_none(directory: Path):
         return None
 
 
-def _run_check_apply(args, make_client, *, apply: bool) -> int:
+def _run_check_apply(args, make_client, *, apply: bool, latest_fw: int | None = None,
+                     force_banner: bool = False, stderr_isatty: bool = False) -> int:
     inv = _load_or_none(Path(args.inventory))
     if inv is None:
         return 2
@@ -70,15 +99,16 @@ def _run_check_apply(args, make_client, *, apply: bool) -> int:
             print(f"{mac} config-error: MAC not in inventory")
             code = max(code, 2)
             continue
-        coro = (apply_device(inv[mac], make_client, set_time=args.set_time) if apply
-                else check_device(inv[mac], make_client))
+        coro = (apply_device(inv[mac], make_client, set_time=args.set_time, latest_fw=latest_fw) if apply
+                else check_device(inv[mac], make_client, latest_fw=latest_fw))
         report = asyncio.run(coro)
-        _print_report(report)
+        _print_report(report, force_banner=force_banner, stderr_isatty=stderr_isatty)
         code = max(code, EXIT_FOR_STATUS.get(report.status, 2))
     return code
 
 
-def _run_capture(args, make_client) -> int:
+def _run_capture(args, make_client, *, latest_fw: int | None = None,
+                 force_banner: bool = False, stderr_isatty: bool = False) -> int:
     directory = Path(args.inventory)
     directory.mkdir(parents=True, exist_ok=True)
     common_path = directory / "common.yaml"
@@ -105,6 +135,8 @@ def _run_capture(args, make_client) -> int:
     if live is None or "device_config" not in live:
         print(f"capture: {mac} unreachable or unreadable", file=sys.stderr)
         return 2
+    _print_banner(firmware_warning((live.get("device_config") or {}).get("_ver"), latest_fw),
+                  force=force_banner, tty=stderr_isatty)
     sections = {"device_config": live["device_config"]}
     if "comfort" in live:
         sections["comfort"] = live["comfort"]
@@ -134,7 +166,8 @@ def _run_capture(args, make_client) -> int:
     return 0
 
 
-def _run_dump(args, make_client) -> int:
+def _run_dump(args, make_client, *, latest_fw: int | None = None,
+              force_banner: bool = False, stderr_isatty: bool = False) -> int:
     mac = args.mac.upper()
     client = make_client(mac)
 
@@ -154,6 +187,8 @@ def _run_dump(args, make_client) -> int:
     if live is None:
         print(f"dump: {mac} unreachable", file=sys.stderr)
         return 2
+    _print_banner(firmware_warning((live.get("device_config") or {}).get("_ver"), latest_fw),
+                  force=force_banner, tty=stderr_isatty)
     for cmd_id in sorted(live.get("_raw", {})):
         raw: bytes = live["_raw"][cmd_id]
         if cmd_id == 0x18:
@@ -175,11 +210,22 @@ def _run_discover(args, discover_fn) -> int:
     return 0
 
 
+def _add_version_flags(parser) -> None:
+    g = parser.add_mutually_exclusive_group()
+    g.add_argument("--version-check", action="store_true",
+                   help="force the firmware-freshness banner on stderr")
+    g.add_argument("--no-version-check", action="store_true",
+                   help="never fetch firmware.json for the freshness banner")
+
+
 def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
-         discover_fn: Callable[[float], list[dict]] | None = None) -> int:
+         discover_fn: Callable[[float], list[dict]] | None = None,
+         version_checker=None, stderr_isatty: bool | None = None) -> int:
     make_client = make_client or _default_make_client
     if discover_fn is None:
         discover_fn = lambda timeout: asyncio.run(_discover(timeout))
+    if stderr_isatty is None:
+        stderr_isatty = sys.stderr.isatty()
 
     p = argparse.ArgumentParser(prog="atc-fleet", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -197,6 +243,7 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
     c.add_argument("--capture-secrets", dest="capture_secrets", action="store_true", default=True,
                    help="extract bindkey from device into secrets.yaml (default)")
     c.add_argument("--no-capture-secrets", dest="capture_secrets", action="store_false")
+    _add_version_flags(c)
 
     for name in ("check", "apply"):
         s = sub.add_parser(name, help=f"{name} fleet against inventory")
@@ -204,16 +251,28 @@ def main(argv=None, *, make_client: Callable[[str], DeviceClient] | None = None,
         s.add_argument("--inventory", default="inventory")
         if name == "apply":
             s.add_argument("--set-time", action="store_true")
+        _add_version_flags(s)
 
     du = sub.add_parser("dump", help="print raw command replies (secrets masked)")
     du.add_argument("--mac", required=True)
     du.add_argument("--inventory", default="inventory")
+    _add_version_flags(du)
 
     args = p.parse_args(argv)
     if args.cmd == "discover":
         return _run_discover(args, discover_fn)
+    enabled, force_banner = _version_settings(args)
+    checker = version_checker
+    if checker is None and enabled:
+        checker = VersionChecker(default_cache_path(),
+                                 debug=os.environ.get("ATC_FLEET_DEBUG") == "1")
+    latest_fw = _fetch_latest(checker, enabled)
     if args.cmd == "capture":
-        return _run_capture(args, make_client)
+        return _run_capture(args, make_client, latest_fw=latest_fw,
+                            force_banner=force_banner, stderr_isatty=stderr_isatty)
     if args.cmd == "dump":
-        return _run_dump(args, make_client)
-    return _run_check_apply(args, make_client, apply=(args.cmd == "apply"))
+        return _run_dump(args, make_client, latest_fw=latest_fw,
+                         force_banner=force_banner, stderr_isatty=stderr_isatty)
+    return _run_check_apply(args, make_client, apply=(args.cmd == "apply"),
+                            latest_fw=latest_fw, force_banner=force_banner,
+                            stderr_isatty=stderr_isatty)
