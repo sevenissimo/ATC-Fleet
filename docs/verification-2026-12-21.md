@@ -104,6 +104,24 @@ anywhere in this tool or in verification.
 - One-device reversible write trials (sensor zero offset −0.1 °C,
   clock delta, TRG threshold): each applied, verified converged on
   re-read, then restored to the previous value.
+
+## Phase C hardware verification
+
+- `mac` get succeeded on all five sensors.
+- `mi-keys --show` (masked output only) completed on all five after a
+  burst-frame loss bug in the multi-queue reader was found and fixed
+  (unified notification queue; regression test pins burst delivery).
+  All five carry a token+bindkey block from their original binding;
+  no secret values are recorded here.
+- `pin` simulation smoke on the owner-designated test sensor
+  (identified only in-session, never in tracked docs) against a
+  scratch inventory: double entry accepted, `pin_code` saved locally,
+  no BLE connection attempted.
+- `lr-reset` was not issued during verification: the previously
+  coded-PHY-stuck sensor already runs with BT5 PHY off after the
+  fleet apply, so the operation would be a no-op write; its
+  reversibility paths (re-apply, `0xDD 0x01`, defaults, manual phone
+  app per upstream README) are documented in the Phase C design.
 - [ ] Bindkeys are extracted from the devices on first capture (source of
       truth; an all-zero readback counts as "unset" and is rejected, never
       written). The owner cross-checks extracted values locally against

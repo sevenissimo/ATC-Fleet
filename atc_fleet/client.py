@@ -59,6 +59,7 @@ class BleakTransport:
         self._device = None
         self._client = None
         self._queues: dict[int, asyncio.Queue] = {}
+        self._any_queue: asyncio.Queue | None = None
         self.rssi: int | None = None
 
     def _queue(self, cmd_id: int) -> asyncio.Queue:
@@ -68,6 +69,8 @@ class BleakTransport:
         b = bytes(data)
         if b:
             self._queue(b[0]).put_nowait(b)
+            if self._any_queue is not None:
+                self._any_queue.put_nowait(b)
 
     async def find(self, timeout: float | None = None) -> bool:
         from bleak import BleakScanner
@@ -90,6 +93,7 @@ class BleakTransport:
         from bleak import BleakClient
 
         self._queues.clear()  # drop stale replies from any previous session
+        self._any_queue = asyncio.Queue()
         if self._device is None:
             if not await self.find():
                 raise DeviceUnreachable(f"{self.mac} not heard during scan")
@@ -130,19 +134,24 @@ class BleakTransport:
             raise ReplyTimeout(f"no reply to {cmd_id:#04x} within {timeout}s") from None
 
     async def read_any(self, cmd_ids, timeout: float = 3.0) -> bytes:
-        tasks = {asyncio.ensure_future(self._queue(c).get()): c for c in cmd_ids}
-        try:
-            done, _pending = await asyncio.wait(tasks, timeout=timeout)
-        except Exception:
-            for t in tasks:
-                t.cancel()
-            raise
-        if not done:
-            for t in tasks:
-                t.cancel()
-            raise ReplyTimeout(f"no frame within {timeout}s")
-        task = next(iter(done))
-        return task.result()
+        # Single unified queue: racing per-cmd getters would cancel and
+        # lose frames that arrived in the same burst (observed on the
+        # staged Mi-keys readback). Non-matching heads are skipped.
+        if self._any_queue is None:
+            self._any_queue = asyncio.Queue()
+        wanted = set(cmd_ids)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise ReplyTimeout(f"no frame within {timeout}s")
+            try:
+                frame = await asyncio.wait_for(self._any_queue.get(), remaining)
+            except asyncio.TimeoutError:
+                raise ReplyTimeout(f"no frame within {timeout}s") from None
+            if frame and frame[0] in wanted:
+                return frame
 
 
 class DeviceClient:
