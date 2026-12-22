@@ -21,6 +21,7 @@ SEQ = [
 async def test_read_mi_keys_all_complete_single_write():
     t = FakeTransport(frames=list(SEQ))
     c = DeviceClient(t)
+    await t.connect()
     blocks = await c.read_mi_keys_all()
     assert blocks[0x12] == b"T" * 18 + b"U" * 10
     assert t.writes.count(b"\x15") == 1
@@ -30,6 +31,7 @@ async def test_read_mi_keys_all_complete_single_write():
 async def test_read_mi_keys_all_truncated_raises_partial():
     t = FakeTransport(frames=SEQ[:2])
     c = DeviceClient(t)
+    await t.connect()
     with pytest.raises(MiKeysIncomplete) as ei:
         await c.read_mi_keys_all(timeout=0.1)
     assert 0x10 in ei.value.partial
@@ -40,5 +42,6 @@ async def test_get_mac():
     reply = bytes([0x10, 8]) + bytes.fromhex("ffeeddccbbaa") + bytes([0x11, 0x22])
     t = FakeTransport({0x10: [reply]})
     c = DeviceClient(t)
+    await t.connect()
     d = await c.get_mac()
     assert d == {"mac": "AA:BB:CC:DD:EE:FF", "rand": "1122"}
