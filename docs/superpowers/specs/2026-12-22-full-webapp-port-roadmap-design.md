@@ -84,15 +84,27 @@ Not yet implemented, grouped:
   `0xDD` long-range reset. Each destructive op requires `--yes`-style
   explicit opt-in per device and is never part of declarative `apply`
   unless the inventory section explicitly enables it.
-- **Phase D — OTA**: port `ble_ota.py` behaviour (release selection by
-  HW id from `firmware.json`, `--check`, `--file`, `--stock` Mi
-  activation, ExtOTA `0x73` for >128 KB / Zigbee images) as an
-  `update` subcommand reusing the registry/transport. The banner from
-  Phase A then points to a real remedy.
-- **Debug commands `0xD1–0xDE`**: out of scope by default; only behind
-  a separate `--dangerous` flag added in a later phase if ever needed.
-  `0xD4` (read flash block) may be pulled forward as a read-only
-  diagnostic; erase/write/boot commands stay out.
+- **Phase D — OTA as a batch wrapper over upstream `ble_ota.py`**:
+  verified 2026-12-22 — upstream `utils/ble_ota.py` is actively
+  maintained (last commits 2026-10-28 / 2026-11-21, webapp updated
+  2026-11-23) and covers the standard Telink BLE OTA path: release
+  selection by HW id from `firmware.json`, `--check`, `--file`,
+  `--force`, device-list file, and `--stock` Mi activation
+  (register+login). The only webapp OTA features it lacks are ExtOTA
+  (`0x73`, >128 KB / Zigbee images) and the `TelinkOTA.html`
+  old-protocol variant. `atc_fleet` will therefore **vendor a pinned
+  snapshot** of `ble_ota.py` (MIT licensed; provenance header with
+  upstream commit SHA and date, plus a sync procedure) and expose it
+  as an `update` subcommand driven by our YAML inventory: sequential
+  per-device status/reporting for the whole fleet, `--check` for all,
+  passthrough of `--file/--force/--stock`. Devices needing ExtOTA are
+  reported as unsupported by the wrapper (with the web flasher named
+  as fallback) rather than silently mishandled; porting `0x73` is a
+  possible later addition, not part of the wrapper. The Phase A
+  banner then points to a real remedy.
+- **Debug commands `0xD1–0xDE`**: out of scope, permanently for this
+  project (owner decision). No flash-block read/write/erase commands
+  will be implemented.
 - **Other webapp pages** (GraphMemo/GraphAtc/DevPoint/Advertising) are
   views over Phase B data (memo read, live measures, passive scan);
   a `listen`/`memo` output (CSV/JSON) covers them without cloning pages.
