@@ -8,3 +8,4 @@ inventory/*
 !inventory/common.example.yaml
 !inventory/secrets.example.yaml
 .superpowers/
+build/
