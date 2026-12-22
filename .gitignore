@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+.venv/
+*.pyc
+# Public-repo hygiene: the real fleet inventory (device MACs, names,
+# secrets.yaml) stays local-only. Only placeholder examples are tracked.
+inventory/*
+!inventory/common.example.yaml
+!inventory/secrets.example.yaml
+.superpowers/

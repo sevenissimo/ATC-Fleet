@@ -1,0 +1,90 @@
+# Hardware verification log (2026-12-21) — REDACTED public copy
+
+Real MACs, device names and inventory values live only in the owner's
+local, gitignored inventory. This log uses placeholders:
+device A = `AA:BB:CC:DD:EE:FF`, others `...EE:01/02/...`.
+
+## Automated tests
+
+- Full suite: 56 passed (`pytest -q`), including codec vectors captured
+  read-only from device A during design.
+
+## Read-only verification (device A)
+
+- `discover`: device A visible (~-63 dBm at 3 m; improves when moved closer).
+- `capture` from device A into the local inventory: OK (after adding
+  connect retries — BlueZ connects to these devices time out intermittently).
+- `check` against the captured inventory: **converged**, exit 0, no writes.
+
+## Trial apply incident (device A) — root cause and fix
+
+- A one-field trial change (`memo_averaging`) was applied and the
+  re-read showed many unrelated fields changed ("verify-failed").
+- Root cause (confirmed against firmware `cmd_parser.c`:
+  `memcpy(&cfg, &req->dat[1], len)`): our `0x55` *set* payload included
+  the version byte that only the *get* reply carries, shifting every
+  field by one byte. The device stored the shifted struct.
+- Fix: set payload is now cmd + struct starting at `flg` (no version
+  byte); regression tests pin the exact byte layout. 54 tests pass.
+- Recovery: the original captured config was re-sent in the correct
+  format. **Restore verified**: a later readback shows the original
+  values exactly (fw 5.9, hw id 4, BTHome, advertising 2.5 s, measure x4,
+  TX vant/+0.04 dBm, bindkey present). Early post-restore GATT sessions
+  returned `Unlikely Error`/disconnects; sessions stabilised once the
+  devices were physically moved next to the adapter.
+
+## Battery note
+
+The fleet runs on LIR2032 rechargeable cells whose voltage swings
+wildly (reported ~2.5–4.7 V); the firmware's battery % derived from
+that voltage is therefore **not** used as a device-health criterion
+anywhere in this tool or in verification.
+
+## Multi-device verification (later same day, devices moved close)
+
+- Three further sensors are advertising; read-only `read_state` succeeded
+  on two of them. Captured into the owner's local inventory (bindkeys
+  extracted from the devices, matched on re-check):
+  - device B: fw 5.1, hw B1.4, BTHome encrypted already on, adv 5 s,
+  - device C: BTHome encrypted already on, adv 10 s, different TX power,
+  - device A: re-captured after restore, bindkey extracted.
+  Each device checked against its own captured inventory: **converged**
+  (including bindkey `match`), exit 0, no writes performed.
+- One advertising sensor consistently refuses GATT connection
+  (`connect failed after retries`) while its beacon is strong. Hypothesis:
+  LE Long Range/coded-PHY advertising is enabled on it (per upstream
+  docs a battery power-cycle resets Long Range to plain BLE 4.2
+  connectable). Owner action: power-cycle that unit, then retry capture.
+- 4 of 5 sensors powered during verification; 1 unpowered by the owner.
+
+## Fleet apply (production profile) — completed
+
+- All five sensors powered and captured (bindkeys extracted from the
+  devices into the owner's local `secrets.yaml`).
+- Fleet `apply` of the production profile (BTHome encrypted,
+  advertising 5 s, measurement 60 s, flash history 30 min, TX ≈0 dBm
+  except one sensor kept at −1.42 dBm): **all five applied**, each
+  verified by re-read.
+- One sensor (the coded-PHY/BT5 one) lost/replaced its bindkey after
+  the apply (known low-voltage defect); a background retry performed a
+  targeted re-apply of the salvaged bindkey and reached convergence.
+- Final fleet `check`: **5/5 converged**, bindkey match on all five,
+  exit 0.
+- Desk comparison with all sensors side by side: temperatures within a
+  narrow band (two sensors read on average +0.05…+0.1 °C vs. the group,
+  inside SHT sensor tolerance — no calibration applied). RSSI varies
+  −60…−72 dBm even for a stationary sensor. Battery voltages span the
+  LIR2032 range; per the operating rule they are not used as a health
+  criterion (one cell at ~2.7 V is near discharge and flagged for the
+  owner's attention only).
+- [ ] Bindkeys are extracted from the devices on first capture (source of
+      truth; an all-zero readback counts as "unset" and is rejected, never
+      written). The owner cross-checks extracted values locally against
+      Home Assistant's copies (only hashed/stale copies available there —
+      plaintext cannot be recovered from HA, and stale keys are not
+      trusted). A device that lost its encoding/bindkey must surface in
+      `check` as `adv_crypto` drift and/or secret mismatch and be treated
+      as unprovisioned. Owner keeps real keys only in local
+      `inventory/secrets.yaml` (chmod 600, never committed) and updates
+      Home Assistant BTHome receivers when encrypted beacons are first
+      applied fleet-wide.

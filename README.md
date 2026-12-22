@@ -1,0 +1,89 @@
+# atc-fleet
+
+Declarative fleet configuration for BLE temperature/humidity sensors running
+the [pvvx ATC_MiThermometer](https://github.com/pvvx/ATC_MiThermometer)
+firmware, from Linux with `bleak`. This tool configures devices; for OTA
+firmware updates use upstream `utils/ble_ota.py` (roadmap: see
+`docs/superpowers/specs/`).
+
+## Install
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install .
+```
+
+## Inventory (local only — never commit)
+
+The tracked tree ships placeholders only (`inventory/common.example.yaml`,
+`inventory/secrets.example.yaml`). Your real inventory stays local and is
+gitignored (`inventory/*` except the examples):
+
+```
+inventory/
+  common.yaml          # fleet-wide desired state
+  <MAC without colons>.yaml   # per device: extends common.yaml + overrides
+  secrets.yaml         # per-device bindkeys (chmod 600, NEVER commit)
+```
+
+Start from a reference device instead of typing values:
+
+```bash
+atc-fleet capture --mac AA:BB:CC:DD:EE:FF   # writes common.yaml + device stub
+```
+
+Bindkey rule: on first capture the bindkey is extracted **from the device**
+(default; `--no-capture-secrets` to skip) into the local `secrets.yaml` —
+the device is the source of truth. Cross-check the extracted value against
+whatever your receiver (e.g. Home Assistant) holds locally before trusting
+it: stale or hashed receiver-side copies cannot be recovered, and a device
+that has "lost" its encoding will show up in `check` as `adv_crypto` drift
+and/or a bindkey mismatch — treat it as unprovisioned and re-apply.
+
+`secrets.yaml` holds, per MAC, `bthome_bindkey` (32 hex chars) and,
+for Xiaomi-enabled devices only, `xiaomi_token` (24) + `xiaomi_bindkey` (32).
+
+## Usage
+
+## Sensor naming
+
+Sensors are referred to by the last three MAC octets, matching their BLE
+names (`ATC_XXXXXX`) and the physical labels on the devices — e.g.
+`DD:EE:FF` (`ATC_DDEEFF`, placeholder). Real device suffixes are kept in
+the owner's local, gitignored inventory only. See
+`docs/power-and-settings-guide.md` for power/settings rationale.
+
+```bash
+atc-fleet discover                       # reachable sensors + RSSI
+atc-fleet check                          # read-only diff vs inventory (exit 1 = drift, 2 = unreachable/config error)
+atc-fleet apply [MAC ...]                # write only drift, re-read, verify
+atc-fleet apply --set-time               # also send host UTC time (0x23)
+atc-fleet dump --mac AA:BB:CC:DD:EE:FF   # raw replies, secrets masked
+```
+
+`check`/`apply` accept zero or more MACs (default: whole inventory).
+Undeclared fields are never touched: desired state overlays a fresh live
+read, and unmodeled bytes are preserved.
+
+## Encrypted beacons
+
+The fleet target is BTHome v2 with encrypted beacons (`adv_crypto: true`).
+When you apply that to a device, Home Assistant (or any BTHome receiver)
+must be given the same per-device bindkey from your local `secrets.yaml`
+at the same time, or it will stop decoding that sensor. Bindkeys are never
+printed by this tool.
+
+## Development
+
+```bash
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/python -m pytest -q
+```
+
+## Security notes
+
+- Never commit `inventory/secrets.yaml`, real inventory files, or any
+  MAC/name identifying your home setup; this repository is public.
+- `check` never writes. `apply` writes only differing settings and then
+  verifies by re-reading; if a radio-parameter write drops the BLE
+  session, it reconnects and re-reads.

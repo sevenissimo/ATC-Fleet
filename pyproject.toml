@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atc-fleet"
+version = "0.1.0"
+description = "Declarative fleet configuration for pvvx ATC MiThermometer sensors"
+requires-python = ">=3.11"
+dependencies = ["bleak", "PyYAML"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+atc-fleet = "atc_fleet.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["atc_fleet*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

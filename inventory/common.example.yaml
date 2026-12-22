@@ -1,0 +1,31 @@
+# Fleet-wide desired state — balanced profile.
+# Full rationale: docs/power-and-settings-guide.md
+# Copy to common.yaml locally; per-device overrides go in <MAC>.yaml;
+# real bindkeys only in the gitignored secrets.yaml.
+device_config:
+  advertising_type: bthome        # native HA BTHome; format changes break receivers
+  adv_crypto: true                # encrypted beacons: AES cost ~0 vs radio startup; receivers need the bindkey
+  adv_flags: true                 # LE discoverable flags: negligible airtime, better compatibility
+  bt5phy: false                   # AVOID: coded PHY stretches airtime ~8x (2-3x energy) and breaks plain BLE 4.2 centrals
+  longrange: false                # AVOID on coin cells: same airtime/connectability problem as bt5phy
+  comfort_smiley: true            # LCD content is ~free (<1ms refresh); only screen_off-capable HW saves by blanking
+  show_clock: false               # page rotation costs ~nothing; keep off for a static reading
+  temp_unit_fahrenheit: false
+  show_battery: false             # battery *measurement* is ~80nA; display page is free — off is cosmetic
+  tx_measures: false              # no notify flood during connections; beacons still carry every measurement
+  lp_measures: false              # low-power sensor mode saves only ~4% but degrades accuracy — keep off
+  smiley: 0
+  adv_interval_delay: 10          # pseudo-random jitter de-synchronises fleet beacon collisions; ~free
+  event_adv_cnt: 6                # beacons per reed/trigger event only; firmware minimum
+  advertising_interval_ms: 5000.0 # 5s: half the radio events of the 2.5s default. 10s saves more energy but >~3s makes GATT config flaky on some centrals
+  measure_interval: 4             # multiplier: measurement period = adv x this. 4x5s=20s here; slow rooms can use x12=60s for longer battery life
+  rf_tx_power_dbm: 0.04           # vant code 169 (~0dBm, firmware default). Lower saves ~nothing; >+3dBm risks brown-out resets on coin/LIR2032 cells
+  rf_tx_supply: vant
+  connect_latency_ms: 1000        # default cap: peripheral skips connection events. 0 would wake the radio constantly while connected
+  lcd_min_step_s: 12.75           # max LCD refresh interval; refresh itself costs <1ms, so this is a free win
+  memo_averaging: 90              # flash-record period = adv x measure x this = 30min here. Recompute from the period, not the count; 0 disables flash history
+comfort:
+  temp_lo_c: 21.0
+  temp_hi_c: 26.0
+  humi_lo_pct: 30.0
+  humi_hi_pct: 60.0
